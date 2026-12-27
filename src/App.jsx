@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
-  Wifi,
   Cloud,
   Laptop,
   Smartphone,
   Tablet,
   Monitor,
-  Send,
   FolderUp,
   FileUp,
   Copy,
@@ -15,6 +13,7 @@ import {
   QrCode,
   Link2,
   ShieldCheck,
+  ShieldAlert,
   Zap,
   History,
   Volume2,
@@ -29,8 +28,14 @@ import {
   ArrowDownLeft,
   AlertCircle,
   CheckCircle2,
-  Sparkles,
-  Trash2
+  MessageSquare,
+  Phone,
+  Video,
+  MonitorUp,
+  Trash2,
+  Settings2,
+  FolderOpen,
+  UserPlus
 } from 'lucide-react';
 import { TRANSLATIONS } from './i18n.js';
 import {
@@ -42,8 +47,22 @@ import {
   saveDeviceName
 } from './utils/device.js';
 import { extractFilesFromDataTransfer, normalizeFileList } from './utils/files.js';
-import { playDoneChime, playIncomingChime, playPairChime } from './utils/sound.js';
+import {
+  playCallEndChime,
+  playDoneChime,
+  playIncomingChime,
+  playMsgChime,
+  playPairChime,
+  startCallerRingback,
+  startRingtone,
+  stopCallerRingback,
+  stopRingtone
+} from './utils/sound.js';
 import { TransferEngine } from './engine/TransferEngine.js';
+import ChatPanel from './components/ChatPanel.jsx';
+import CallStage from './components/CallStage.jsx';
+import SecurityModal from './components/SecurityModal.jsx';
+import InviteModal from './components/InviteModal.jsx';
 
 function DeviceIcon({ type, size = 22 }) {
   if (type === 'mobile') return <Smartphone size={size} />;
@@ -73,6 +92,42 @@ function useSpotlight() {
     el.style.setProperty('--my', `${e.clientY - rect.top}px`);
   }, []);
   return { onPointerMove };
+}
+
+function formatShortDuration(sec) {
+  if (!sec || sec <= 0) return '';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function loadSavedTurn() {
+  try {
+    const raw = localStorage.getItem('vayudrop_custom_turn');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeRoomSlug(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+}
+
+function loadRecentRooms() {
+  try {
+    const raw = localStorage.getItem('vayudrop_recent_rooms');
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x.length >= 3).slice(0, 5) : [];
+  } catch {
+    return [];
+  }
 }
 
 export default function App() {
@@ -113,6 +168,7 @@ export default function App() {
       return '';
     }
   });
+  const [recentRooms, setRecentRooms] = useState(loadRecentRooms);
 
   const [wsConnected, setWsConnected] = useState(false);
   const [myPin, setMyPin] = useState('');
@@ -130,17 +186,36 @@ export default function App() {
   const [copiedKey, setCopiedKey] = useState('');
   const [qrOpen, setQrOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
 
-  const [dockTab, setDockTab] = useState('cockpit');
-  const [textDraft, setTextDraft] = useState('');
+  // Unified right panel tabs: 'files' | 'chat' | 'history'
+  const [dockTab, setDockTab] = useState('files');
   const [autoAcceptPeers, setAutoAcceptPeers] = useState({});
   const [routeModes, setRouteModes] = useState({});
   const [peerTransports, setPeerTransports] = useState({});
-  const [peerKeyIds, setPeerKeyIds] = useState({});
+  const [peerSafety, setPeerSafety] = useState({});
+  const [verifiedPeers, setVerifiedPeers] = useState({});
 
+  const [customTurn, setCustomTurn] = useState(loadSavedTurn);
+  const [serverIceServers, setServerIceServers] = useState([]);
+
+  // Transfers & Activity
   const [transfers, setTransfers] = useState([]);
   const [speedSamples, setSpeedSamples] = useState([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   const [incomingOffer, setIncomingOffer] = useState(null);
+
+  // E2E Ephemeral Chat
+  const [chatsByPeer, setChatsByPeer] = useState({});
+  const [unreadByPeer, setUnreadByPeer] = useState({});
+  const [typingByPeer, setTypingByPeer] = useState({});
+  const [chatTtlMs, setChatTtlMs] = useState(0);
+
+  // E2E Call & Screen Share
+  const [activeCall, setActiveCall] = useState(null);
+  const [callStats, setCallStats] = useState(null);
+  const [callMinimized, setCallMinimized] = useState(false);
+
   const [toasts, setToasts] = useState([]);
 
   const wsRef = useRef(null);
@@ -154,39 +229,55 @@ export default function App() {
   const identityRef = useRef(identity);
   const meshRoomRef = useRef(meshRoom);
   const langRef = useRef(lang);
+  const dockTabRef = useRef(dockTab);
+  const selectedPeerIdRef = useRef(selectedPeerId);
+  const [, setClockTick] = useState(0);
 
-  useEffect(() => {
-    autoAcceptRef.current = autoAcceptPeers;
-  }, [autoAcceptPeers]);
-  useEffect(() => {
-    mutedRef.current = muted;
-  }, [muted]);
-  useEffect(() => {
-    identityRef.current = identity;
-  }, [identity]);
-  useEffect(() => {
-    meshRoomRef.current = meshRoom;
-  }, [meshRoom]);
-  useEffect(() => {
-    langRef.current = lang;
-  }, [lang]);
+  useEffect(() => { autoAcceptRef.current = autoAcceptPeers; }, [autoAcceptPeers]);
+  useEffect(() => { mutedRef.current = muted; }, [muted]);
+  useEffect(() => { identityRef.current = identity; }, [identity]);
+  useEffect(() => { meshRoomRef.current = meshRoom; }, [meshRoom]);
+  useEffect(() => { langRef.current = lang; }, [lang]);
+  useEffect(() => { dockTabRef.current = dockTab; }, [dockTab]);
+  useEffect(() => { selectedPeerIdRef.current = selectedPeerId; }, [selectedPeerId]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('vayudrop_theme', theme);
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem('vayudrop_theme', theme); } catch {}
   }, [theme]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem('vayudrop_lang', lang);
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem('vayudrop_lang', lang); } catch {}
   }, [lang]);
+
+  // Fetch optional server-provided STUN/TURN configuration
+  useEffect(() => {
+    fetch('/api/rtc-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.iceServers) setServerIceServers(data.iceServers);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Merge server ICE servers with optional local-only custom TURN server
+  useEffect(() => {
+    if (!engineRef.current) return;
+    const base = serverIceServers.length > 0 ? [...serverIceServers] : [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' }
+    ];
+    if (customTurn?.urls) {
+      const turnEntry = {
+        urls: customTurn.urls.split(',').map((u) => u.trim()).filter(Boolean)
+      };
+      if (customTurn.username) turnEntry.username = customTurn.username;
+      if (customTurn.credential) turnEntry.credential = customTurn.credential;
+      base.push(turnEntry);
+    }
+    engineRef.current.setIceServers(base);
+  }, [serverIceServers, customTurn]);
 
   const pushToast = useCallback((text, tone = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -199,20 +290,19 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const pairParam = params.get('pair');
-    const meshParam = params.get('mesh');
-    if (pairParam) {
-      pendingPairUrlRef.current = pairParam.replace(/[\s-]/g, '');
-    }
+    const meshParam = params.get('room') || params.get('invite') || params.get('mesh');
+    if (pairParam) pendingPairUrlRef.current = pairParam.replace(/[\s-]/g, '');
     if (meshParam && meshParam.trim().length >= 3) {
-      const cleanMesh = meshParam.trim().slice(0, 64);
+      const cleanMesh = sanitizeRoomSlug(meshParam) || meshParam.trim().slice(0, 64);
       setMeshRoom(cleanMesh);
       setMeshInput(cleanMesh);
       meshRoomRef.current = cleanMesh;
-      try {
-        localStorage.setItem('vayudrop_mesh_room', cleanMesh);
-      } catch {
-        // ignore
-      }
+      try { localStorage.setItem('vayudrop_mesh_room', cleanMesh); } catch {}
+      setRecentRooms((prev) => {
+        const next = [cleanMesh, ...prev.filter((r) => r !== cleanMesh)].slice(0, 5);
+        try { localStorage.setItem('vayudrop_recent_rooms', JSON.stringify(next)); } catch {}
+        return next;
+      });
     }
     if (pairParam || meshParam) {
       window.history.replaceState({}, '', window.location.pathname);
@@ -245,6 +335,73 @@ export default function App() {
     [allOnlinePeers, selectedPeerId]
   );
 
+  // Disappearing message expiry sweeper (runs only when any message has a TTL)
+  useEffect(() => {
+    const hasExpiry = Object.values(chatsByPeer).some((list) => list.some((m) => m.expiresAt > 0));
+    if (!hasExpiry) return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      setChatsByPeer((prev) => {
+        let changed = false;
+        const next = {};
+        for (const [pid, list] of Object.entries(prev)) {
+          const filtered = list.filter((m) => !m.expiresAt || m.expiresAt > now);
+          if (filtered.length !== list.length) changed = true;
+          next[pid] = filtered;
+        }
+        return changed ? next : prev;
+      });
+      setClockTick((c) => c + 1);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [chatsByPeer]);
+
+  // Mark messages read when viewing a peer's Chat tab
+  useEffect(() => {
+    if (dockTab !== 'chat' || !selectedPeerId) return;
+    const unread = unreadByPeer[selectedPeerId] || 0;
+    if (unread > 0) {
+      setUnreadByPeer((prev) => ({ ...prev, [selectedPeerId]: 0 }));
+      engineRef.current?.sendChatMeta(selectedPeerId, 'read', { ts: Date.now() });
+    }
+  }, [dockTab, selectedPeerId, unreadByPeer]);
+
+  // Poll live WebRTC call quality stats while a call is active
+  useEffect(() => {
+    if (
+      !activeCall ||
+      activeCall.state === 'ringing' ||
+      activeCall.state === 'calling' ||
+      activeCall.state === 'remote-ringing'
+    ) {
+      setCallStats(null);
+      return;
+    }
+    const id = setInterval(async () => {
+      const s = await engineRef.current?.getCallStats();
+      if (s) setCallStats(s);
+    }, 1800);
+    return () => clearInterval(id);
+  }, [activeCall?.callId, activeCall?.state]);
+
+  // Incoming ringtone & outgoing caller ringback lifecycle
+  useEffect(() => {
+    if (activeCall?.state === 'ringing') {
+      stopCallerRingback();
+      startRingtone(muted);
+    } else if (activeCall?.state === 'calling' || activeCall?.state === 'remote-ringing') {
+      stopRingtone();
+      startCallerRingback(muted);
+    } else {
+      stopRingtone();
+      stopCallerRingback();
+    }
+    return () => {
+      stopRingtone();
+      stopCallerRingback();
+    };
+  }, [activeCall?.state, muted]);
+
   const upsertTransferItem = useCallback((item) => {
     setTransfers((prev) => {
       const idx = prev.findIndex((x) => x.id === item.id);
@@ -253,7 +410,7 @@ export default function App() {
         next[idx] = { ...next[idx], ...item };
         return next;
       }
-      return [item, ...prev].slice(0, 40);
+      return [item, ...prev].slice(0, 50);
     });
   }, []);
 
@@ -262,7 +419,7 @@ export default function App() {
     setSpeedSamples((prev) => [...prev.slice(-15), mbps]);
   }, []);
 
-  // Initialize WebSocket + hardened TransferEngine
+  // Initialize WebSocket + v3 TransferEngine
   useEffect(() => {
     let closedByCleanup = false;
     let reconnectTimer = null;
@@ -291,9 +448,19 @@ export default function App() {
 
         if (ev.type === 'transport-changed') {
           setPeerTransports((prev) => ({ ...prev, [ev.peerId]: ev.transport }));
-          if (ev.keyId) {
-            setPeerKeyIds((prev) => ({ ...prev, [ev.peerId]: ev.keyId }));
+          if (ev.safety?.keyId) {
+            setPeerSafety((prev) => ({ ...prev, [ev.peerId]: ev.safety }));
           }
+          return;
+        }
+
+        if (ev.type === 'keys-rotated') {
+          if (ev.safety?.keyId) {
+            setPeerSafety((prev) => ({ ...prev, [ev.peerId]: ev.safety }));
+            // Clear prior manual verification since epoch changed
+            setVerifiedPeers((prev) => ({ ...prev, [ev.peerId]: '' }));
+          }
+          pushToast(trDict.toastKeysRotated, 'ok');
           return;
         }
 
@@ -302,26 +469,78 @@ export default function App() {
           return;
         }
 
-        if (ev.type === 'text-sent') {
-          playDoneChime(mutedRef.current);
-          upsertTransferItem(ev.transfer);
-          pushToast(trDict.toastTextSent(ev.transfer.peerName), 'ok');
+        if (ev.type === 'chat-message') {
+          const msg = { ...ev.message, peerName: ev.message.peerName || peerLookup(ev.message.peerId) };
+          setChatsByPeer((prev) => ({
+            ...prev,
+            [msg.peerId]: [...(prev[msg.peerId] || []), msg].slice(-120)
+          }));
+
+          if (msg.direction === 'received') {
+            playMsgChime(mutedRef.current);
+            const currentlyViewing =
+              dockTabRef.current === 'chat' && selectedPeerIdRef.current === msg.peerId;
+            if (currentlyViewing) {
+              engine.sendChatMeta(msg.peerId, 'read', { ts: Date.now() });
+            } else {
+              setUnreadByPeer((prev) => ({
+                ...prev,
+                [msg.peerId]: (prev[msg.peerId] || 0) + 1
+              }));
+              pushToast(`${msg.peerName}: ${msg.text.slice(0, 48)}`, 'info');
+            }
+          }
           return;
         }
 
-        if (ev.type === 'text-received') {
-          playIncomingChime(mutedRef.current);
-          const pName = peerLookup(ev.transfer.peerId);
-          const item = { ...ev.transfer, peerName: pName };
-          upsertTransferItem(item);
-          pushToast(trDict.toastTextReceived(pName), 'ok');
+        if (ev.type === 'chat-typing') {
+          setTypingByPeer((prev) => ({ ...prev, [ev.peerId]: ev.active }));
+          return;
+        }
+
+        if (ev.type === 'chat-read') {
+          setChatsByPeer((prev) => ({
+            ...prev,
+            [ev.peerId]: (prev[ev.peerId] || []).map((m) =>
+              m.direction === 'sent' && m.sentAt <= ev.upToTs ? { ...m, read: true } : m
+            )
+          }));
+          return;
+        }
+
+        if (ev.type === 'chat-burn') {
+          setChatsByPeer((prev) => ({ ...prev, [ev.peerId]: [] }));
+          setUnreadByPeer((prev) => ({ ...prev, [ev.peerId]: 0 }));
+          pushToast(trDict.chatBurnedToast, 'info');
+          return;
+        }
+
+        if (ev.type === 'call-updated') {
+          if (!ev.call) {
+            setActiveCall(null);
+            setCallMinimized(false);
+          } else {
+            const pName = ev.call.peerName || peerLookup(ev.call.peerId);
+            setActiveCall({ ...ev.call, peerName: pName });
+          }
+          return;
+        }
+
+        if (ev.type === 'call-ended') {
+          stopRingtone();
+          stopCallerRingback();
+          playCallEndChime(mutedRef.current);
+          if (ev.summary) {
+            upsertTransferItem(ev.summary);
+            const dur = formatShortDuration(ev.summary.durationSec);
+            pushToast(trDict.callEnded(dur), 'info');
+          }
           return;
         }
 
         if (ev.type === 'incoming-offer') {
           const peerName = peerLookup(ev.offer.peerId);
-          const shouldAuto = Boolean(autoAcceptRef.current[ev.offer.peerId]);
-          if (shouldAuto) {
+          if (autoAcceptRef.current[ev.offer.peerId]) {
             engine.acceptIncoming(ev.offer.id);
           } else {
             playIncomingChime(mutedRef.current);
@@ -376,9 +595,7 @@ export default function App() {
                 document.body.appendChild(a);
                 a.click();
                 a.remove();
-              } catch {
-                // fallback button always visible
-              }
+              } catch {}
             }
           } else if (finalItem.status === 'failed') {
             pushToast(trDict.toastFailed(finalItem.reason || 'Error'), 'err');
@@ -397,11 +614,16 @@ export default function App() {
 
       ws.onopen = () => {
         setWsConnected(true);
+        let preferredPin = '';
+        try {
+          preferredPin = sessionStorage.getItem('vayudrop_tab_pin') || '';
+        } catch {}
         ws.send(
           JSON.stringify({
             type: 'hello',
             device: identityRef.current,
-            meshKey: meshRoomRef.current || null
+            meshKey: meshRoomRef.current || null,
+            preferredPin: /^\d{6}$/.test(preferredPin) ? preferredPin : undefined
           })
         );
         if (pendingPairUrlRef.current) {
@@ -417,18 +639,19 @@ export default function App() {
           return;
         }
         let msg;
-        try {
-          msg = JSON.parse(event.data);
-        } catch {
-          return;
-        }
+        try { msg = JSON.parse(event.data); } catch { return; }
         if (!msg) return;
         const trDict = TRANSLATIONS[langRef.current] || TRANSLATIONS.en;
 
         switch (msg.type) {
           case 'welcome':
             setMyPin(msg.pin);
+            try { sessionStorage.setItem('vayudrop_tab_pin', String(msg.pin || '')); } catch {}
             engine.setSelfPeerId(msg.peerId);
+            break;
+          case 'pin-updated':
+            setMyPin(msg.pin);
+            try { sessionStorage.setItem('vayudrop_tab_pin', String(msg.pin || '')); } catch {}
             break;
           case 'roster':
             setNearbyPeers(msg.nearby || []);
@@ -462,9 +685,7 @@ export default function App() {
 
       ws.onclose = () => {
         setWsConnected(false);
-        if (!closedByCleanup) {
-          reconnectTimer = setTimeout(connect, 1800);
-        }
+        if (!closedByCleanup) reconnectTimer = setTimeout(connect, 1800);
       };
     };
 
@@ -473,22 +694,26 @@ export default function App() {
     return () => {
       closedByCleanup = true;
       clearTimeout(reconnectTimer);
+      stopRingtone();
+      stopCallerRingback();
       engine.destroy();
       wsRef.current?.close();
     };
   }, [upsertTransferItem, pushSpeedSample, pushToast]);
 
+  // Pre-warm ECDH + WebRTC when selecting a peer
   useEffect(() => {
     if (selectedPeerId && engineRef.current) {
       engineRef.current.ensureSession(selectedPeerId);
     }
   }, [selectedPeerId]);
 
+  // Ctrl+V paste to send text (into E2E chat) or screenshot image directly
   useEffect(() => {
     const onPaste = (e) => {
       if (!selectedPeer || !engineRef.current) return;
       const tag = document.activeElement?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea') return;
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
 
       const items = Array.from(e.clipboardData?.items || []);
       const imageItem = items.find((it) => it.kind === 'file' && it.type.startsWith('image/'));
@@ -498,6 +723,7 @@ export default function App() {
           const named = new File([file], `clipboard-${Date.now()}.png`, {
             type: file.type || 'image/png'
           });
+          setDockTab('files');
           engineRef.current.sendFiles(selectedPeer.peerId, selectedPeer.name, [
             { file: named, relativePath: named.name }
           ]);
@@ -507,12 +733,13 @@ export default function App() {
 
       const txt = e.clipboardData?.getData('text/plain');
       if (txt && txt.trim()) {
-        engineRef.current.sendText(selectedPeer.peerId, selectedPeer.name, txt);
+        setDockTab('chat');
+        engineRef.current.sendEncryptedChat(selectedPeer.peerId, selectedPeer.name, txt, { ttlMs: chatTtlMs });
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [selectedPeer]);
+  }, [selectedPeer, chatTtlMs]);
 
   const pairLink = useMemo(() => {
     if (!myPin) return window.location.origin;
@@ -536,9 +763,7 @@ export default function App() {
       setCopiedKey(key);
       pushToast(t.toastCopied, 'ok');
       setTimeout(() => setCopiedKey(''), 1800);
-    } catch {
-      // ignore
-    }
+    } catch {}
   };
 
   const commitDeviceName = () => {
@@ -566,32 +791,43 @@ export default function App() {
     }
   };
 
-  const handleJoinMesh = (e) => {
-    e.preventDefault();
-    const clean = meshInput.trim().slice(0, 64);
+  const enterRoom = useCallback((rawRoom) => {
+    const clean = sanitizeRoomSlug(rawRoom);
     if (clean.length < 3) return;
     setMeshRoom(clean);
+    setMeshInput(clean);
     meshRoomRef.current = clean;
-    try {
-      localStorage.setItem('vayudrop_mesh_room', clean);
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem('vayudrop_mesh_room', clean); } catch {}
+    setRecentRooms((prev) => {
+      const next = [clean, ...prev.filter((r) => r !== clean)].slice(0, 5);
+      try { localStorage.setItem('vayudrop_recent_rooms', JSON.stringify(next)); } catch {}
+      return next;
+    });
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'join-mesh', meshKey: clean }));
     }
-    pushToast(t.toastMeshJoined(clean), 'ok');
+    pushToast((TRANSLATIONS[langRef.current] || TRANSLATIONS.en).toastMeshJoined(clean), 'ok');
+  }, [pushToast]);
+
+  const openInviteModal = () => {
+    if (!meshRoom) {
+      const generated = `vayu-${Math.random().toString(36).slice(2, 7)}`;
+      enterRoom(generated);
+    }
+    setInviteOpen(true);
+  };
+
+  const handleJoinMesh = (e) => {
+    e.preventDefault();
+    if (meshInput.trim().length < 3) return;
+    enterRoom(meshInput);
   };
 
   const handleLeaveMesh = () => {
     setMeshRoom('');
     setMeshInput('');
     meshRoomRef.current = '';
-    try {
-      localStorage.removeItem('vayudrop_mesh_room');
-    } catch {
-      // ignore
-    }
+    try { localStorage.removeItem('vayudrop_mesh_room'); } catch {}
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'join-mesh', meshKey: null }));
     }
@@ -600,16 +836,18 @@ export default function App() {
   const sendFilesToPeer = async (peer, entries) => {
     if (!peer || !entries.length || !engineRef.current) return;
     setSelectedPeerId(peer.peerId);
-    setDockTab('cockpit');
+    if (!activeCall) setDockTab('files');
     await engineRef.current.sendFiles(peer.peerId, peer.name, entries);
   };
 
-  const handleSendText = async (e) => {
-    e.preventDefault();
-    if (!selectedPeer || !textDraft.trim() || !engineRef.current) return;
-    const msg = textDraft;
-    setTextDraft('');
-    await engineRef.current.sendText(selectedPeer.peerId, selectedPeer.name, msg);
+  const handleStartCall = async (mode) => {
+    if (!selectedPeer || !engineRef.current) return;
+    try {
+      setCallMinimized(false);
+      await engineRef.current.startCall(selectedPeer.peerId, selectedPeer.name, mode);
+    } catch (err) {
+      pushToast(err?.message || 'Could not start call', 'err');
+    }
   };
 
   const handleAcceptOffer = async (streamToDisk = false) => {
@@ -618,9 +856,7 @@ export default function App() {
     let writable = null;
     if (streamToDisk && typeof window.showSaveFilePicker === 'function' && offer.files.length === 1) {
       try {
-        const handle = await window.showSaveFilePicker({
-          suggestedName: offer.files[0].name
-        });
+        const handle = await window.showSaveFilePicker({ suggestedName: offer.files[0].name });
         writable = await handle.createWritable();
       } catch (err) {
         if (err?.name === 'AbortError') return;
@@ -628,15 +864,27 @@ export default function App() {
       }
     }
     setIncomingOffer(null);
-    setDockTab('cockpit');
+    setDockTab('files');
     await engineRef.current.acceptIncoming(offer.id, { writable });
+  };
+
+  const handleSaveTurn = (cfg) => {
+    setCustomTurn(cfg);
+    try {
+      if (cfg) localStorage.setItem('vayudrop_custom_turn', JSON.stringify(cfg));
+      else localStorage.removeItem('vayudrop_custom_turn');
+    } catch {}
+    pushToast(t.secTurnSaved, 'ok');
   };
 
   const currentRoute = selectedPeer ? routeModes[selectedPeer.peerId] || 'auto' : 'auto';
   const currentTransport = selectedPeer
     ? peerTransports[selectedPeer.peerId] || (currentRoute === 'relay' ? 'CLOUD_RELAY' : 'CONNECTING')
     : 'CONNECTING';
-  const currentKeyId = selectedPeer ? peerKeyIds[selectedPeer.peerId] || '' : '';
+  const currentSafety = selectedPeer ? peerSafety[selectedPeer.peerId] || null : null;
+  const isCurrentVerified = Boolean(
+    selectedPeer && currentSafety?.keyId && verifiedPeers[selectedPeer.peerId] === currentSafety.keyId
+  );
 
   const transportLabel = (mode) => {
     if (mode === 'LAN_P2P') return t.transportLan;
@@ -662,8 +910,16 @@ export default function App() {
   const activeByPeer = useMemo(() => {
     const map = new Map();
     for (const tr of transfers) {
-      if (tr.status === 'sending' || tr.status === 'receiving' || tr.status === 'waiting-accept' || tr.status === 'negotiating') {
-        const pct = tr.totalBytes > 0 ? Math.min(100, Math.round(((tr.transferredBytes || 0) / tr.totalBytes) * 100)) : 5;
+      if (
+        tr.status === 'sending' ||
+        tr.status === 'receiving' ||
+        tr.status === 'waiting-accept' ||
+        tr.status === 'negotiating'
+      ) {
+        const pct =
+          tr.totalBytes > 0
+            ? Math.min(100, Math.round(((tr.transferredBytes || 0) / tr.totalBytes) * 100))
+            : 5;
         map.set(tr.peerId, { ...tr, pct });
       }
     }
@@ -686,24 +942,21 @@ export default function App() {
     };
   }, [speedSamples]);
 
-  const badgeLabel = (relation) => {
-    if (relation === 'nearby') return t.sameWifiBadge;
-    if (relation === 'mesh') return t.meshBadge;
-    return t.remotePairedBadge;
-  };
+  const selectedChatMessages = selectedPeer ? chatsByPeer[selectedPeer.peerId] || [] : [];
+  const selectedUnread = selectedPeer ? unreadByPeer[selectedPeer.peerId] || 0 : 0;
+  const totalUnread = Object.values(unreadByPeer).reduce((a, b) => a + b, 0);
 
-  const badgeClass = (relation) => {
-    if (relation === 'nearby') return 'lan';
-    if (relation === 'mesh') return 'mesh';
-    return 'paired';
-  };
+  const badgeLabel = (relation) =>
+    relation === 'nearby' ? t.sameWifiBadge : relation === 'mesh' ? t.meshBadge : t.remotePairedBadge;
+  const badgeClass = (relation) =>
+    relation === 'nearby' ? 'lan' : relation === 'mesh' ? 'mesh' : 'paired';
 
   return (
     <>
       <div className="ambient-canvas" aria-hidden="true" />
 
       <div className="app-shell">
-        {/* Top Brand & Controls Bar */}
+        {/* Top Bar */}
         <header className="spotlight-surface topbar reveal-1" {...spotlight}>
           <div className="brand-lockup">
             <div className="brand-logo-wrap">
@@ -723,6 +976,26 @@ export default function App() {
                 {wsConnected && allOnlinePeers.length > 0 ? ` · ${t.nodesOnline(allOnlinePeers.length)}` : ''}
               </span>
             </div>
+
+            <button
+              type="button"
+              className="btn-primary invite-topbar-btn"
+              onClick={openInviteModal}
+              title={t.inviteTitle}
+            >
+              <UserPlus size={14} />
+              <span>{t.inviteFriendBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              className="control-btn"
+              onClick={() => setSecurityOpen(true)}
+              title={t.secTitle}
+            >
+              <Settings2 size={15} />
+              <span className="hide-xs">{t.secTitle}</span>
+            </button>
 
             <button
               type="button"
@@ -753,11 +1026,10 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Interactive Spatial Stage */}
+        {/* Main Interactive Stage */}
         <main className="stage-grid">
-          {/* LEFT: Live Spatial Radar */}
+          {/* LEFT: Spatial Orbital Radar */}
           <section className="spotlight-surface radar-panel reveal-2" {...spotlight}>
-            {/* Self Device & PIN Strip */}
             <div className="self-strip">
               <div className="self-id">
                 <div className="self-avatar">
@@ -769,12 +1041,7 @@ export default function App() {
                   </div>
                   <div className="self-name-row">
                     {editingName ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          commitDeviceName();
-                        }}
-                      >
+                      <form onSubmit={(e) => { e.preventDefault(); commitDeviceName(); }}>
                         <input
                           className="self-name-input"
                           value={nameDraft}
@@ -823,11 +1090,7 @@ export default function App() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  className="control-btn"
-                  onClick={() => handleCopy('link', pairLink)}
-                >
+                <button type="button" className="control-btn" onClick={() => handleCopy('link', pairLink)}>
                   {copiedKey === 'link' ? <Check size={14} /> : <Link2 size={14} />}
                   <span>{copiedKey === 'link' ? t.copied : t.copyLink}</span>
                 </button>
@@ -839,16 +1102,11 @@ export default function App() {
               </div>
             </div>
 
-            {/* Interactive Orbital Radar Canvas */}
+            {/* Orbital Field */}
             <div
               className={`orbital-field ${globalDragActive ? 'global-drag' : ''}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setGlobalDragActive(true);
-              }}
-              onDragLeave={(e) => {
-                if (e.currentTarget === e.target) setGlobalDragActive(false);
-              }}
+              onDragOver={(e) => { e.preventDefault(); setGlobalDragActive(true); }}
+              onDragLeave={(e) => { if (e.currentTarget === e.target) setGlobalDragActive(false); }}
               onDrop={async (e) => {
                 e.preventDefault();
                 setGlobalDragActive(false);
@@ -858,7 +1116,6 @@ export default function App() {
                 }
               }}
             >
-              {/* Crisp SVG Concentric Radar + Sweep + Active Energy Beams */}
               <svg className="radar-svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">
                 <defs>
                   <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -880,35 +1137,30 @@ export default function App() {
                 <line x1="50" y1="3" x2="50" y2="95" stroke="var(--radar-line)" strokeWidth="0.18" />
 
                 <g className="sweep-rotator">
-                  <path
-                    d="M 50 49 L 50 3 A 46 46 0 0 1 82.5 16.5 Z"
-                    fill="url(#sweepGrad)"
-                    opacity="0.55"
-                  />
+                  <path d="M 50 49 L 50 3 A 46 46 0 0 1 82.5 16.5 Z" fill="url(#sweepGrad)" opacity="0.55" />
                 </g>
 
                 {allOnlinePeers.map((peer, idx) => {
                   const pos = computeOrbitPosition(idx, allOnlinePeers.length);
                   const activeTx = activeByPeer.get(peer.peerId);
+                  const inCallWith = activeCall?.peerId === peer.peerId;
                   const isSel = selectedPeerId === peer.peerId;
                   return (
-                    <g key={`beam-${peer.peerId}`}>
-                      <line
-                        x1="50"
-                        y1="49"
-                        x2={pos.x}
-                        y2={pos.y}
-                        stroke={activeTx ? 'url(#beamGrad)' : isSel ? 'var(--accent-bright)' : 'var(--radar-line)'}
-                        strokeWidth={activeTx ? '0.75' : isSel ? '0.45' : '0.24'}
-                        className={activeTx ? 'beam-dash' : ''}
-                        opacity={activeTx ? 0.95 : isSel ? 0.72 : 0.45}
-                      />
-                    </g>
+                    <line
+                      key={`beam-${peer.peerId}`}
+                      x1="50"
+                      y1="49"
+                      x2={pos.x}
+                      y2={pos.y}
+                      stroke={activeTx || inCallWith ? 'url(#beamGrad)' : isSel ? 'var(--accent-bright)' : 'var(--radar-line)'}
+                      strokeWidth={activeTx || inCallWith ? '0.8' : isSel ? '0.45' : '0.24'}
+                      className={activeTx || inCallWith ? 'beam-dash' : ''}
+                      opacity={activeTx || inCallWith ? 0.95 : isSel ? 0.72 : 0.45}
+                    />
                   );
                 })}
               </svg>
 
-              {/* Center Hub */}
               <div className="orbital-center">
                 <div className={`center-beacon ${allOnlinePeers.length === 0 ? 'pulsing' : ''}`}>
                   <img src="/ppm-logo.png" alt="VayuDrop Hub" />
@@ -922,10 +1174,10 @@ export default function App() {
                 )}
               </div>
 
-              {/* Orbiting Peer Nodes */}
               {allOnlinePeers.map((peer, idx) => {
                 const pos = computeOrbitPosition(idx, allOnlinePeers.length);
                 const activeTx = activeByPeer.get(peer.peerId);
+                const peerUnread = unreadByPeer[peer.peerId] || 0;
                 const relClass = badgeClass(peer.relation);
                 const radius = 37;
                 const circ = 2 * Math.PI * radius;
@@ -957,16 +1209,10 @@ export default function App() {
                     <div className={`node-orb ${relClass}`}>
                       <DeviceIcon type={peer.deviceType} size={24} />
                       <span className={`node-badge-dot ${relClass}`}>{badgeLabel(peer.relation)}</span>
+                      {peerUnread > 0 && <span className="node-unread-dot">{peerUnread}</span>}
                       {activeTx && (
                         <svg className="node-progress-ring" viewBox="0 0 84 84">
-                          <circle
-                            cx="42"
-                            cy="42"
-                            r={radius}
-                            fill="none"
-                            stroke="rgba(6,182,212,0.2)"
-                            strokeWidth="4"
-                          />
+                          <circle cx="42" cy="42" r={radius} fill="none" stroke="rgba(6,182,212,0.2)" strokeWidth="4" />
                           <circle
                             cx="42"
                             cy="42"
@@ -990,11 +1236,17 @@ export default function App() {
                 <div className="empty-radar-overlay">
                   <div className="empty-radar-title">{t.radarWaitingTitle}</div>
                   <div className="empty-radar-sub">{t.radarWaitingSub}</div>
+                  <div className="empty-radar-cta">
+                    <button type="button" className="btn-primary" onClick={openInviteModal}>
+                      <UserPlus size={14} />
+                      <span>{t.inviteFriendBtn}</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Bottom Dual Controls: Remote PIN Pair + Private Mesh Room */}
+            {/* Dual Easy Connect Strip */}
             <div className="connect-strip">
               <div className="mini-console">
                 <div className="mini-label">
@@ -1038,11 +1290,7 @@ export default function App() {
                       minLength={3}
                       maxLength={64}
                     />
-                    <button
-                      type="submit"
-                      className="btn-secondary"
-                      disabled={meshInput.trim().length < 3}
-                    >
+                    <button type="submit" className="btn-secondary" disabled={meshInput.trim().length < 3}>
                       {t.meshJoinBtn}
                     </button>
                   </form>
@@ -1057,11 +1305,9 @@ export default function App() {
                         className="control-btn"
                         style={{ height: 28, padding: '0 8px' }}
                         onClick={() =>
-                          handleCopy(
-                            'mesh-link',
-                            `${window.location.origin}/?mesh=${encodeURIComponent(meshRoom)}`
-                          )
+                          handleCopy('mesh-link', `${window.location.origin}/?room=${encodeURIComponent(meshRoom)}`)
                         }
+                        title={t.copyLink}
                       >
                         {copiedKey === 'mesh-link' ? <Check size={13} /> : <Link2 size={13} />}
                       </button>
@@ -1080,16 +1326,138 @@ export default function App() {
             </div>
           </section>
 
-          {/* RIGHT: Interactive Beam Deck */}
+          {/* RIGHT: Unified Peer Action Hub (Easy to Find Options!) */}
           <aside className="spotlight-surface dock-panel reveal-3" {...spotlight}>
-            <div className="dock-tabs">
+            {/* Hidden global file/folder inputs so Files, Chat & active Call drawer can trigger them */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              style={{ display: 'none' }}
+              onChange={async (e) => {
+                const entries = normalizeFileList(e.target.files);
+                e.target.value = '';
+                const target =
+                  (activeCall && allOnlinePeers.find((p) => p.peerId === activeCall.peerId)) || selectedPeer;
+                await sendFilesToPeer(target, entries);
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              webkitdirectory=""
+              directory=""
+              multiple
+              style={{ display: 'none' }}
+              onChange={async (e) => {
+                const entries = normalizeFileList(e.target.files);
+                e.target.value = '';
+                const target =
+                  (activeCall && allOnlinePeers.find((p) => p.peerId === activeCall.peerId)) || selectedPeer;
+                await sendFilesToPeer(target, entries);
+              }}
+            />
+
+            {/* Persistent Peer Header + 1-Click Call/Screen/Chat/Files Actions */}
+            {selectedPeer ? (
+              <div className="peer-hub-header">
+                <div className="peer-hub-top">
+                  <div className="target-left">
+                    <div className="target-icon">
+                      <DeviceIcon type={selectedPeer.deviceType} size={19} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="target-name">{selectedPeer.name}</div>
+                      <div className="target-sub tabular">
+                        <span>{transportLabel(currentTransport)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`shield-btn ${isCurrentVerified ? 'verified' : ''}`}
+                    onClick={() => setSecurityOpen(true)}
+                  >
+                    {isCurrentVerified ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+                    <span>
+                      {isCurrentVerified
+                        ? t.verifiedBadge
+                        : currentSafety?.keyId
+                          ? `#${currentSafety.keyId}`
+                          : t.unverifiedLabel}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Unmistakable 1-Click Quick Action Strip */}
+                <div className="quick-action-grid">
+                  <button
+                    type="button"
+                    className={`qa-btn ${dockTab === 'files' ? 'active' : ''}`}
+                    onClick={() => setDockTab('files')}
+                  >
+                    <FolderOpen size={17} />
+                    <span>{t.quickActionFiles}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`qa-btn ${dockTab === 'chat' ? 'active' : ''}`}
+                    onClick={() => setDockTab('chat')}
+                  >
+                    <MessageSquare size={17} />
+                    <span>{t.quickActionChat}</span>
+                    {selectedUnread > 0 && <span className="qa-unread">{selectedUnread}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="qa-btn call-action"
+                    onClick={() => handleStartCall('audio')}
+                    disabled={Boolean(activeCall)}
+                  >
+                    <Phone size={17} />
+                    <span>{t.quickActionAudio}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="qa-btn call-action"
+                    onClick={() => handleStartCall('video')}
+                    disabled={Boolean(activeCall)}
+                  >
+                    <Video size={17} />
+                    <span>{t.quickActionVideo}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="qa-btn call-action"
+                    onClick={() => handleStartCall('screen')}
+                    disabled={Boolean(activeCall)}
+                  >
+                    <MonitorUp size={17} />
+                    <span>{t.quickActionScreen}</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Clean 3-Tab Switcher */}
+            <div className="dock-tabs tri">
               <button
                 type="button"
-                className={`dock-tab-btn ${dockTab === 'cockpit' ? 'active' : ''}`}
-                onClick={() => setDockTab('cockpit')}
+                className={`dock-tab-btn ${dockTab === 'files' ? 'active' : ''}`}
+                onClick={() => setDockTab('files')}
               >
-                <Sparkles size={14} />
-                <span>{t.cockpitTab}</span>
+                <FileUp size={14} />
+                <span>{t.filesTab}</span>
+              </button>
+              <button
+                type="button"
+                className={`dock-tab-btn ${dockTab === 'chat' ? 'active' : ''}`}
+                onClick={() => setDockTab('chat')}
+              >
+                <MessageSquare size={14} />
+                <span>{t.chatTab}</span>
+                {totalUnread > 0 && <span className="tab-dot">{totalUnread}</span>}
               </button>
               <button
                 type="button"
@@ -1104,172 +1472,92 @@ export default function App() {
               </button>
             </div>
 
-            {dockTab === 'cockpit' ? (
+            {/* Tab Content */}
+            {!selectedPeer && dockTab !== 'history' ? (
               <div className="dock-content">
-                {selectedPeer ? (
-                  <>
-                    <div className="target-banner">
-                      <div className="target-left">
-                        <div className="target-icon">
-                          <DeviceIcon type={selectedPeer.deviceType} size={19} />
-                        </div>
-                        <div style={{ minWidth: 0 }}>
-                          <div className="target-name">{selectedPeer.name}</div>
-                          <div className="target-sub tabular">
-                            <ShieldCheck size={12} style={{ color: 'var(--emerald)' }} />
-                            <span>{transportLabel(currentTransport)}</span>
-                            {currentKeyId && (
-                              <span style={{ color: 'var(--accent-bright)' }}>
-                                · {t.keyVerifiedLabel} #{currentKeyId}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="route-pills">
-                        <button
-                          type="button"
-                          className={`route-pill ${currentRoute === 'auto' ? 'active' : ''}`}
-                          onClick={() => {
-                            setRouteModes((p) => ({ ...p, [selectedPeer.peerId]: 'auto' }));
-                            engineRef.current?.setPreferredRoute(selectedPeer.peerId, 'auto');
-                          }}
-                        >
-                          {t.routeAuto}
-                        </button>
-                        <button
-                          type="button"
-                          className={`route-pill ${currentRoute === 'relay' ? 'active' : ''}`}
-                          onClick={() => {
-                            setRouteModes((p) => ({ ...p, [selectedPeer.peerId]: 'relay' }));
-                            engineRef.current?.setPreferredRoute(selectedPeer.peerId, 'relay');
-                          }}
-                        >
-                          {t.routeRelay}
-                        </button>
-                      </div>
-                    </div>
-
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      style={{ display: 'none' }}
-                      onChange={async (e) => {
-                        const entries = normalizeFileList(e.target.files);
-                        e.target.value = '';
-                        await sendFilesToPeer(selectedPeer, entries);
-                      }}
-                    />
-                    <input
-                      ref={folderInputRef}
-                      type="file"
-                      webkitdirectory=""
-                      directory=""
-                      multiple
-                      style={{ display: 'none' }}
-                      onChange={async (e) => {
-                        const entries = normalizeFileList(e.target.files);
-                        e.target.value = '';
-                        await sendFilesToPeer(selectedPeer, entries);
-                      }}
-                    />
-
-                    <div
-                      className={`dropzone ${dropzoneActive ? 'active' : ''}`}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDropzoneActive(true);
-                      }}
-                      onDragLeave={() => setDropzoneActive(false)}
-                      onDrop={async (e) => {
-                        e.preventDefault();
-                        setDropzoneActive(false);
-                        const entries = await extractFilesFromDataTransfer(e.dataTransfer);
-                        await sendFilesToPeer(selectedPeer, entries);
-                      }}
-                    >
-                      <div className="dropzone-actions">
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          onClick={() => fileInputRef.current?.click()}
-                        >
-                          <FileUp size={15} />
-                          <span>{t.pickFilesBtn}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          onClick={() => folderInputRef.current?.click()}
-                        >
-                          <FolderUp size={15} />
-                          <span>{t.pickFolderBtn}</span>
-                        </button>
-                      </div>
-                      <div className="dropzone-hint">{t.dropHint}</div>
-                      <div className="crypto-tag">
-                        <ShieldCheck size={12} />
-                        <span>{t.encryptedBadge}</span>
-                      </div>
-                    </div>
-
-                    <form className="text-beam-form" onSubmit={handleSendText}>
-                      <textarea
-                        className="text-beam-area"
-                        rows={1}
-                        value={textDraft}
-                        onChange={(e) => setTextDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault();
-                            handleSendText(e);
-                          }
-                        }}
-                        placeholder={t.textBeamPlaceholder}
-                      />
-                      <button
-                        type="submit"
-                        className="btn-primary"
-                        style={{ height: 'auto', minHeight: 44 }}
-                        disabled={!textDraft.trim()}
-                      >
-                        <Send size={14} />
-                        <span>{t.sendTextBtn}</span>
-                      </button>
-                    </form>
-
-                    <div
-                      className="toggle-line"
-                      onClick={() =>
-                        setAutoAcceptPeers((prev) => ({
-                          ...prev,
-                          [selectedPeer.peerId]: !prev[selectedPeer.peerId]
-                        }))
-                      }
-                    >
-                      <span>{t.autoAcceptLabel}</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={Boolean(autoAcceptPeers[selectedPeer.peerId])}
-                        className={`switch-track ${autoAcceptPeers[selectedPeer.peerId] ? 'on' : ''}`}
-                      >
-                        <span className="switch-thumb" />
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="empty-state">
-                    <div style={{ fontWeight: 700, color: 'var(--ink)', fontSize: '0.94rem', marginBottom: 4 }}>
-                      {t.noPeerSelectedTitle}
-                    </div>
-                    <div>{t.noPeerSelectedSub}</div>
+                <div className="empty-state">
+                  <div style={{ fontWeight: 700, color: 'var(--ink)', fontSize: '0.96rem', marginBottom: 6 }}>
+                    {t.noPeerSelectedTitle}
                   </div>
-                )}
+                  <div>{t.noPeerSelectedSub}</div>
+                </div>
+              </div>
+            ) : dockTab === 'files' ? (
+              <div className="dock-content">
+                <div
+                  className={`dropzone ${dropzoneActive ? 'active' : ''}`}
+                  onDragOver={(e) => { e.preventDefault(); setDropzoneActive(true); }}
+                  onDragLeave={() => setDropzoneActive(false)}
+                  onDrop={async (e) => {
+                    e.preventDefault();
+                    setDropzoneActive(false);
+                    const entries = await extractFilesFromDataTransfer(e.dataTransfer);
+                    await sendFilesToPeer(selectedPeer, entries);
+                  }}
+                >
+                  <div className="dropzone-actions">
+                    <button type="button" className="btn-primary" onClick={() => fileInputRef.current?.click()}>
+                      <FileUp size={15} />
+                      <span>{t.pickFilesBtn}</span>
+                    </button>
+                    <button type="button" className="btn-secondary" onClick={() => folderInputRef.current?.click()}>
+                      <FolderUp size={15} />
+                      <span>{t.pickFolderBtn}</span>
+                    </button>
+                  </div>
+                  <div className="dropzone-hint">{t.dropHint}</div>
+                  <div className="crypto-tag">
+                    <ShieldCheck size={12} />
+                    <span>{t.encryptedBadge}</span>
+                  </div>
+                </div>
 
-                {/* Throughput Sparkline */}
+                {/* Compact Route & Auto-accept Row */}
+                <div className="compact-prefs-row">
+                  <div className="route-pills">
+                    <button
+                      type="button"
+                      className={`route-pill ${currentRoute === 'auto' ? 'active' : ''}`}
+                      onClick={() => {
+                        setRouteModes((p) => ({ ...p, [selectedPeer.peerId]: 'auto' }));
+                        engineRef.current?.setPreferredRoute(selectedPeer.peerId, 'auto');
+                      }}
+                    >
+                      {t.routeAuto}
+                    </button>
+                    <button
+                      type="button"
+                      className={`route-pill ${currentRoute === 'relay' ? 'active' : ''}`}
+                      onClick={() => {
+                        setRouteModes((p) => ({ ...p, [selectedPeer.peerId]: 'relay' }));
+                        engineRef.current?.setPreferredRoute(selectedPeer.peerId, 'relay');
+                      }}
+                    >
+                      {t.routeRelay}
+                    </button>
+                  </div>
+
+                  <div
+                    className="toggle-line"
+                    onClick={() =>
+                      setAutoAcceptPeers((prev) => ({
+                        ...prev,
+                        [selectedPeer.peerId]: !prev[selectedPeer.peerId]
+                      }))
+                    }
+                  >
+                    <span>{t.autoAcceptLabel}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(autoAcceptPeers[selectedPeer.peerId])}
+                      className={`switch-track ${autoAcceptPeers[selectedPeer.peerId] ? 'on' : ''}`}
+                    >
+                      <span className="switch-thumb" />
+                    </button>
+                  </div>
+                </div>
+
                 {sparklinePath.peak > 0 && (
                   <div className="spark-strip">
                     <div style={{ fontSize: '0.72rem', color: 'var(--ink-muted)', fontWeight: 600 }}>
@@ -1291,7 +1579,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Active Stream Feed */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div className="mini-label">
                     <span>{t.liveTransfersTitle}</span>
@@ -1302,7 +1589,13 @@ export default function App() {
                         style={{ height: 22, padding: '0 8px', fontSize: '0.67rem' }}
                         onClick={() =>
                           setTransfers((prev) =>
-                            prev.filter((x) => x.status === 'sending' || x.status === 'receiving' || x.status === 'waiting-accept' || x.status === 'negotiating')
+                            prev.filter(
+                              (x) =>
+                                x.status === 'sending' ||
+                                x.status === 'receiving' ||
+                                x.status === 'waiting-accept' ||
+                                x.status === 'negotiating'
+                            )
                           )
                         }
                       >
@@ -1312,169 +1605,199 @@ export default function App() {
                     )}
                   </div>
 
-                  {transfers.length === 0 ? (
+                  {transfers.filter((x) => x.kind !== 'call').length === 0 ? (
                     <div className="empty-state">{t.historyEmpty}</div>
                   ) : (
                     <div className="feed-list">
-                      {transfers.map((tr) => {
-                        const pct =
-                          tr.totalBytes > 0
-                            ? Math.min(100, Math.round(((tr.transferredBytes || 0) / tr.totalBytes) * 100))
-                            : tr.status === 'completed'
-                              ? 100
-                              : 0;
-                        const isDone = tr.status === 'completed';
-                        const isFailed = tr.status === 'failed';
-                        const isActive =
-                          tr.status === 'sending' ||
-                          tr.status === 'receiving' ||
-                          tr.status === 'waiting-accept' ||
-                          tr.status === 'negotiating';
+                      {transfers
+                        .filter((x) => x.kind !== 'call')
+                        .map((tr) => {
+                          const pct =
+                            tr.totalBytes > 0
+                              ? Math.min(100, Math.round(((tr.transferredBytes || 0) / tr.totalBytes) * 100))
+                              : tr.status === 'completed'
+                                ? 100
+                                : 0;
+                          const isDone = tr.status === 'completed';
+                          const isFailed = tr.status === 'failed';
+                          const isActive =
+                            tr.status === 'sending' ||
+                            tr.status === 'receiving' ||
+                            tr.status === 'waiting-accept' ||
+                            tr.status === 'negotiating';
 
-                        return (
-                          <div key={tr.id} className={`tx-card ${isFailed ? 'failed' : ''}`}>
-                            <div className="tx-top">
-                              <div style={{ minWidth: 0 }}>
-                                <div className="tx-title">
-                                  {tr.direction === 'sent' ? (
-                                    <ArrowUpRight size={14} style={{ color: 'var(--accent-bright)', flexShrink: 0 }} />
-                                  ) : (
-                                    <ArrowDownLeft size={14} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
-                                  )}
-                                  <span>{tr.kind === 'text' ? 'Clipboard Beam' : tr.fileName}</span>
+                          return (
+                            <div key={tr.id} className={`tx-card ${isFailed ? 'failed' : ''}`}>
+                              <div className="tx-top">
+                                <div style={{ minWidth: 0 }}>
+                                  <div className="tx-title">
+                                    {tr.direction === 'sent' ? (
+                                      <ArrowUpRight size={14} style={{ color: 'var(--accent-bright)', flexShrink: 0 }} />
+                                    ) : (
+                                      <ArrowDownLeft size={14} style={{ color: 'var(--emerald)', flexShrink: 0 }} />
+                                    )}
+                                    <span>{tr.fileName}</span>
+                                  </div>
+                                  <div className="tx-meta tabular">
+                                    <span>{tr.peerName}</span>
+                                    <span>·</span>
+                                    <span>{formatBytes(tr.totalBytes)}</span>
+                                    <span>·</span>
+                                    <span>{transportLabel(tr.transport)}</span>
+                                    {isActive && tr.speedBytesPerSec > 0 && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{formatSpeed(tr.speedBytesPerSec)}</span>
+                                        <span>·</span>
+                                        <span>{formatEta(tr.etaSeconds)}</span>
+                                      </>
+                                    )}
+                                    {isDone && tr.avgSpeedMbps > 0 && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{tr.avgSpeedMbps} Mbps</span>
+                                      </>
+                                    )}
+                                    {tr.hashVerified === true && (
+                                      <span className="mini-badge ok">{t.hashVerified}</span>
+                                    )}
+                                    {isFailed && <span className="mini-badge err">{tr.reason || t.statusFailed}</span>}
+                                    {tr.status === 'cancelled' && <span className="mini-badge warn">{t.statusCancelled}</span>}
+                                  </div>
                                 </div>
-                                <div className="tx-meta tabular">
-                                  <span>{tr.peerName}</span>
-                                  <span>·</span>
-                                  <span>{formatBytes(tr.totalBytes)}</span>
-                                  <span>·</span>
-                                  <span>{transportLabel(tr.transport)}</span>
-                                  {isActive && tr.speedBytesPerSec > 0 && (
-                                    <>
-                                      <span>·</span>
-                                      <span>{formatSpeed(tr.speedBytesPerSec)}</span>
-                                      <span>·</span>
-                                      <span>{formatEta(tr.etaSeconds)}</span>
-                                    </>
-                                  )}
-                                  {isDone && tr.avgSpeedMbps > 0 && (
-                                    <>
-                                      <span>·</span>
-                                      <span>{tr.avgSpeedMbps} Mbps</span>
-                                    </>
-                                  )}
-                                  {tr.hashVerified === true && (
-                                    <span className="mini-badge ok">{t.hashVerified}</span>
-                                  )}
-                                  {isFailed && <span className="mini-badge err">{tr.reason || t.statusFailed}</span>}
-                                  {tr.status === 'cancelled' && <span className="mini-badge warn">{t.statusCancelled}</span>}
-                                </div>
-                              </div>
 
-                              {isActive && (
-                                <button
-                                  type="button"
-                                  className="control-btn"
-                                  style={{ height: 26, padding: '0 7px' }}
-                                  onClick={() => engineRef.current?.cancelTransfer(tr.id)}
-                                >
-                                  <X size={13} />
-                                </button>
-                              )}
-                            </div>
-
-                            {tr.kind === 'text' ? (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                <div className="text-bubble">{tr.text}</div>
-                                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                                {isActive && (
                                   <button
                                     type="button"
                                     className="control-btn"
-                                    style={{ height: 28 }}
-                                    onClick={() => handleCopy(`txt-${tr.id}`, tr.text)}
+                                    style={{ height: 26, padding: '0 7px' }}
+                                    onClick={() => engineRef.current?.cancelTransfer(tr.id)}
                                   >
-                                    {copiedKey === `txt-${tr.id}` ? <Check size={13} /> : <Copy size={13} />}
-                                    <span>{copiedKey === `txt-${tr.id}` ? t.copied : t.copyTextBtn}</span>
+                                    <X size={13} />
                                   </button>
-                                </div>
+                                )}
                               </div>
-                            ) : (
-                              <>
-                                <div className="bar-track">
-                                  <div
-                                    className={`bar-fill ${isDone ? 'done' : isFailed ? 'failed' : tr.status === 'negotiating' || tr.status === 'waiting-accept' ? 'indeterminate' : ''}`}
-                                    style={
-                                      tr.status === 'negotiating' || tr.status === 'waiting-accept'
-                                        ? undefined
-                                        : { width: `${pct}%` }
-                                    }
-                                  />
+
+                              <div className="bar-track">
+                                <div
+                                  className={`bar-fill ${isDone ? 'done' : isFailed ? 'failed' : tr.status === 'negotiating' || tr.status === 'waiting-accept' ? 'indeterminate' : ''}`}
+                                  style={
+                                    tr.status === 'negotiating' || tr.status === 'waiting-accept'
+                                      ? undefined
+                                      : { width: `${pct}%` }
+                                  }
+                                />
+                              </div>
+                              {tr.status === 'negotiating' && (
+                                <div style={{ fontSize: '0.73rem', color: 'var(--accent-bright)' }}>
+                                  {t.statusNegotiating}
                                 </div>
-                                {tr.status === 'negotiating' && (
-                                  <div style={{ fontSize: '0.73rem', color: 'var(--accent-bright)' }}>
-                                    {t.statusNegotiating}
-                                  </div>
-                                )}
-                                {tr.status === 'waiting-accept' && (
-                                  <div style={{ fontSize: '0.73rem', color: 'var(--amber)' }}>
-                                    {t.statusWaitingAccept}
-                                  </div>
-                                )}
-                                {tr.completedFiles?.some((f) => f.url) && (
-                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                    {tr.completedFiles.map((f, i) =>
-                                      f.url ? (
-                                        <a
-                                          key={i}
-                                          href={f.url}
-                                          download={f.name}
-                                          className="btn-secondary"
-                                          style={{ height: 30, fontSize: '0.75rem', textDecoration: 'none' }}
-                                        >
-                                          <Download size={13} />
-                                          <span>{f.name}</span>
-                                        </a>
-                                      ) : null
-                                    )}
-                                  </div>
-                                )}
-                              </>
-                            )}
-                          </div>
-                        );
-                      })}
+                              )}
+                              {tr.status === 'waiting-accept' && (
+                                <div style={{ fontSize: '0.73rem', color: 'var(--amber)' }}>
+                                  {t.statusWaitingAccept}
+                                </div>
+                              )}
+                              {tr.completedFiles?.some((f) => f.url) && (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  {tr.completedFiles.map((f, i) =>
+                                    f.url ? (
+                                      <a
+                                        key={i}
+                                        href={f.url}
+                                        download={f.name}
+                                        className="btn-secondary"
+                                        style={{ height: 30, fontSize: '0.75rem', textDecoration: 'none' }}
+                                      >
+                                        <Download size={13} />
+                                        <span>{f.name}</span>
+                                      </a>
+                                    ) : null
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                     </div>
                   )}
                 </div>
               </div>
+            ) : dockTab === 'chat' ? (
+              <ChatPanel
+                t={t}
+                peer={selectedPeer}
+                messages={selectedChatMessages}
+                peerTyping={Boolean(typingByPeer[selectedPeer.peerId])}
+                ttlMs={chatTtlMs}
+                onChangeTtl={setChatTtlMs}
+                onSendMessage={(text) =>
+                  engineRef.current?.sendEncryptedChat(selectedPeer.peerId, selectedPeer.name, text, {
+                    ttlMs: chatTtlMs
+                  })
+                }
+                onTyping={(active) =>
+                  engineRef.current?.sendChatMeta(selectedPeer.peerId, 'typing', { active })
+                }
+                onBurnChat={() => {
+                  setChatsByPeer((prev) => ({ ...prev, [selectedPeer.peerId]: [] }));
+                  engineRef.current?.sendChatMeta(selectedPeer.peerId, 'burn');
+                  pushToast(t.chatBurnedToast, 'info');
+                }}
+                onAttachFile={() => fileInputRef.current?.click()}
+                onOpenSecurity={() => setSecurityOpen(true)}
+              />
             ) : (
               <div className="dock-content">
                 {completedHistory.length === 0 ? (
                   <div className="empty-state">{t.historyEmpty}</div>
                 ) : (
-                  <div className="feed-list" style={{ maxHeight: 520 }}>
+                  <div className="feed-list" style={{ maxHeight: 460 }}>
                     {completedHistory.map((item) => (
                       <div key={item.id} className="tx-card">
                         <div className="tx-title">
-                          {item.direction === 'sent' ? (
+                          {item.kind === 'call' ? (
+                            item.callMode === 'screen' ? (
+                              <MonitorUp size={14} style={{ color: 'var(--accent-bright)' }} />
+                            ) : item.callMode === 'video' ? (
+                              <Video size={14} style={{ color: 'var(--accent-bright)' }} />
+                            ) : (
+                              <Phone size={14} style={{ color: 'var(--emerald)' }} />
+                            )
+                          ) : item.direction === 'sent' ? (
                             <ArrowUpRight size={14} style={{ color: 'var(--accent-bright)' }} />
                           ) : (
                             <ArrowDownLeft size={14} style={{ color: 'var(--emerald)' }} />
                           )}
-                          <span>{item.kind === 'text' ? 'Clipboard Beam' : item.fileName}</span>
+                          <span>{item.fileName}</span>
                         </div>
                         <div className="tx-meta tabular">
                           <span>{item.peerName}</span>
-                          <span>·</span>
-                          <span>{t.filesCount(item.fileCount || 1)}</span>
-                          <span>·</span>
-                          <span>{formatBytes(item.totalBytes || 0)}</span>
-                          <span>·</span>
-                          <span>{transportLabel(item.transport)}</span>
-                          {item.avgSpeedMbps > 0 && (
+                          {item.kind === 'call' ? (
+                            <>
+                              {item.durationSec > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span>{formatShortDuration(item.durationSec)}</span>
+                                </>
+                              )}
+                              <span>·</span>
+                              <span>{item.e2eLabel || 'DTLS-SRTP P2P E2E'}</span>
+                            </>
+                          ) : (
                             <>
                               <span>·</span>
-                              <span>{item.avgSpeedMbps} Mbps</span>
+                              <span>{t.filesCount(item.fileCount || 1)}</span>
+                              <span>·</span>
+                              <span>{formatBytes(item.totalBytes || 0)}</span>
+                              <span>·</span>
+                              <span>{transportLabel(item.transport)}</span>
+                              {item.avgSpeedMbps > 0 && (
+                                <>
+                                  <span>·</span>
+                                  <span>{item.avgSpeedMbps} Mbps</span>
+                                </>
+                              )}
                             </>
                           )}
                         </div>
@@ -1487,7 +1810,7 @@ export default function App() {
           </aside>
         </main>
 
-        {/* Branded Production Credits Footer */}
+        {/* Branded Credits Footer */}
         <footer className="spotlight-surface studio-footer reveal-4" {...spotlight}>
           <div className="credit-brand">
             <img src="/ppm-logo.png" alt="Prime & Pixel Media Logo" className="credit-logo" />
@@ -1506,12 +1829,12 @@ export default function App() {
 
           <div className="crypto-tag">
             <ShieldCheck size={12} />
-            <span>VayuDrop v2.0 · Zero-Knowledge P2P</span>
+            <span>VayuDrop v3.5 · Zero-Knowledge E2E</span>
           </div>
         </footer>
       </div>
 
-      {/* Incoming Offer Modal */}
+      {/* Incoming File Offer Modal */}
       {incomingOffer && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal-card">
@@ -1537,10 +1860,7 @@ export default function App() {
               }}
             >
               {incomingOffer.files.map((f, idx) => (
-                <div
-                  key={idx}
-                  style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '2px 0' }}
-                >
+                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '2px 0' }}>
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {f.relativePath || f.name}
                   </span>
@@ -1606,7 +1926,104 @@ export default function App() {
         </div>
       )}
 
-      {/* Tactile Toast Notifications */}
+      {/* Security & TURN Settings Modal */}
+      <SecurityModal
+        t={t}
+        open={securityOpen}
+        onClose={() => setSecurityOpen(false)}
+        peer={selectedPeer}
+        safety={currentSafety}
+        isVerified={isCurrentVerified}
+        onToggleVerified={() => {
+          if (!selectedPeer || !currentSafety?.keyId) return;
+          setVerifiedPeers((prev) => ({
+            ...prev,
+            [selectedPeer.peerId]: isCurrentVerified ? '' : currentSafety.keyId
+          }));
+        }}
+        onRotateKeys={() => selectedPeer && engineRef.current?.rotateSessionKeys(selectedPeer.peerId)}
+        transportLabel={transportLabel(currentTransport)}
+        turnConfig={customTurn}
+        onSaveTurn={handleSaveTurn}
+      />
+
+      {/* 1-Click Remote Friend Invite Modal */}
+      <InviteModal
+        t={t}
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        roomCode={meshRoom}
+        recentRooms={recentRooms}
+        onSetRoom={enterRoom}
+        onCopy={(val) => handleCopy('invite-link', val)}
+      />
+
+      {/* Interactive E2E Audio, Video Call & Screen-Share Stage */}
+      <CallStage
+        t={t}
+        call={activeCall}
+        safetyKeyId={activeCall ? peerSafety[activeCall.peerId]?.keyId || '' : ''}
+        stats={callStats}
+        minimized={callMinimized}
+        onToggleMinimize={() => setCallMinimized((m) => !m)}
+        onToggleMic={() => engineRef.current?.toggleMic()}
+        onToggleCamera={() => engineRef.current?.toggleCamera()}
+        onToggleScreen={() => engineRef.current?.toggleScreenShare()}
+        onSwitchCamera={() => engineRef.current?.switchCamera()}
+        onChangeQuality={(q) => engineRef.current?.setCallQuality(q)}
+        onAcceptAudio={() =>
+          activeCall && engineRef.current?.answerCall(activeCall.callId, { acceptVideo: false })
+        }
+        onAcceptVideo={() =>
+          activeCall && engineRef.current?.answerCall(activeCall.callId, { acceptVideo: true })
+        }
+        onDecline={() => activeCall && engineRef.current?.declineCall(activeCall.callId)}
+        onEnd={() => engineRef.current?.endCall('ended')}
+        onOpenSecurity={() => setSecurityOpen(true)}
+        peer={
+          (activeCall && allOnlinePeers.find((p) => p.peerId === activeCall.peerId)) || selectedPeer
+        }
+        messages={activeCall ? chatsByPeer[activeCall.peerId] || [] : []}
+        unreadCount={activeCall ? unreadByPeer[activeCall.peerId] || 0 : 0}
+        peerTyping={activeCall ? Boolean(typingByPeer[activeCall.peerId]) : false}
+        ttlMs={chatTtlMs}
+        onChangeTtl={setChatTtlMs}
+        onSendMessage={(text) =>
+          activeCall &&
+          engineRef.current?.sendEncryptedChat(activeCall.peerId, activeCall.peerName, text, {
+            ttlMs: chatTtlMs
+          })
+        }
+        onTyping={(active) =>
+          activeCall && engineRef.current?.sendChatMeta(activeCall.peerId, 'typing', { active })
+        }
+        onBurnChat={() => {
+          if (!activeCall) return;
+          setChatsByPeer((prev) => ({ ...prev, [activeCall.peerId]: [] }));
+          engineRef.current?.sendChatMeta(activeCall.peerId, 'burn');
+          pushToast(t.chatBurnedToast, 'info');
+        }}
+        onClearUnread={() => {
+          if (!activeCall) return;
+          setUnreadByPeer((prev) => ({ ...prev, [activeCall.peerId]: 0 }));
+          engineRef.current?.sendChatMeta(activeCall.peerId, 'read', { ts: Date.now() });
+        }}
+        onPickFiles={() => fileInputRef.current?.click()}
+        onPickFolder={() => folderInputRef.current?.click()}
+        onDropEntries={(entries) => {
+          const target =
+            (activeCall && allOnlinePeers.find((p) => p.peerId === activeCall.peerId)) || selectedPeer;
+          return sendFilesToPeer(target, entries);
+        }}
+        peerTransfers={
+          activeCall
+            ? transfers.filter((tr) => tr.kind !== 'call' && tr.peerId === activeCall.peerId)
+            : []
+        }
+        onCancelTransfer={(id) => engineRef.current?.cancelTransfer(id)}
+      />
+
+      {/* Tactile Toast Stack */}
       <div className="toast-stack" aria-live="polite">
         {toasts.map((toast) => (
           <div key={toast.id} className={`toast ${toast.tone}`}>

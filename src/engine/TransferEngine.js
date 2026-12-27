@@ -2,28 +2,39 @@ import {
   createEcdhKeyPair,
   exportPublicKeyJwk,
   deriveAesKeyFromPeerJwk,
+  deriveMediaKeyBytes,
+  deriveSafetyDetails,
   encryptChunkAesGcm,
   decryptChunkAesGcm,
+  encryptJsonPayload,
+  decryptJsonPayload,
   computeSha256Hex,
-  fingerprintJwkPair,
+  hasRtpScriptTransform,
   safeRandomId
 } from '../utils/crypto.js';
 
-const ICE_SERVERS = [
+const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' }
 ];
 
-// Safe chunk sizes well below Safari/Firefox/Android SCTP 64KiB maxMessageSize limit
-const RTC_CHUNK_SIZE = 32 * 1024; // 32 KB
-const RELAY_CHUNK_SIZE = 48 * 1024; // 48 KB
-const MAX_RTC_BUFFERED = 3 * 1024 * 1024; // 3 MB sliding window
-const RTC_BUFFERED_THRESHOLD = 512 * 1024; // 512 KB low watermark
-const RELAY_WINDOW_CHUNKS = 32; // ~1.5 MB max in-flight over E2E Relay
+// Safe chunk sizes below Safari/Firefox/Android SCTP 64KiB maxMessageSize
+const RTC_CHUNK_SIZE = 32 * 1024;
+const RELAY_CHUNK_SIZE = 48 * 1024;
+const MAX_RTC_BUFFERED = 3 * 1024 * 1024;
+const RTC_BUFFERED_THRESHOLD = 512 * 1024;
+const RELAY_WINDOW_CHUNKS = 32;
 const RELAY_ACK_EVERY = 8;
 const RELAY_ACK_TIMEOUT_MS = 18000;
+
+export const QUALITY_PRESETS = {
+  auto: { id: 'auto', width: 1280, height: 720, fps: 30, maxBitrate: 2_500_000, deg: 'balanced' },
+  hd1080: { id: 'hd1080', width: 1920, height: 1080, fps: 30, maxBitrate: 4_500_000, deg: 'maintain-resolution' },
+  smooth60: { id: 'smooth60', width: 1280, height: 720, fps: 60, maxBitrate: 3_500_000, deg: 'maintain-framerate' },
+  saver: { id: 'saver', width: 854, height: 480, fps: 24, maxBitrate: 700_000, deg: 'maintain-framerate' }
+};
 
 function encodeFrame(headerObj, payloadBuffer) {
   const headerBytes = new TextEncoder().encode(JSON.stringify(headerObj));
@@ -48,20 +59,33 @@ function decodeFrame(arrayBuffer) {
 }
 
 export class TransferEngine {
-  constructor({ sendSignal, sendBinary, onEvent }) {
+  constructor({ sendSignal, sendBinary, onEvent, iceServers = null }) {
     this.sendSignal = sendSignal;
     this.sendBinary = sendBinary;
     this.onEvent = onEvent;
     this.selfPeerId = null;
+    this.iceServers = Array.isArray(iceServers) && iceServers.length > 0 ? iceServers : DEFAULT_ICE_SERVERS;
     this.sessions = new Map(); // peerId -> session
-    this.sessionPromises = new Map(); // peerId -> Promise<session> (eliminates async re-entrancy race!)
-    this.activeSends = new Map(); // transferId -> state
-    this.incomingTransfers = new Map(); // transferId -> state
+    this.sessionPromises = new Map();
+    this.activeSends = new Map();
+    this.incomingTransfers = new Map();
     this.preferredRoutes = new Map(); // peerId -> 'auto' | 'relay'
+    this.activeCall = null; // { callId, peerId, peerName, mode, direction, e2eMediaMode, localStream, screenStream, remoteStream, ... }
+    this.callQuality = 'hd1080';
+    this.lastStatsBytes = null;
+    this.lastStatsTs = 0;
   }
 
   setSelfPeerId(peerId) {
     this.selfPeerId = peerId;
+  }
+
+  setIceServers(servers) {
+    if (Array.isArray(servers) && servers.length > 0) {
+      this.iceServers = servers;
+    } else {
+      this.iceServers = DEFAULT_ICE_SERVERS;
+    }
   }
 
   setPreferredRoute(peerId, route) {
@@ -79,6 +103,18 @@ export class TransferEngine {
 
   getSessionKeyId(peerId) {
     return this.sessions.get(peerId)?.keyId || '';
+  }
+
+  getSessionSafety(peerId) {
+    const s = this.sessions.get(peerId);
+    if (!s || !s.keyId) return null;
+    return {
+      keyId: s.keyId,
+      numericCode: s.numericCode || '',
+      emojis: s.emojis || '',
+      epoch: s.keyEpoch || 1,
+      peerHasFrameTransform: Boolean(s.peerHasFrameTransform)
+    };
   }
 
   ensureSession(peerId) {
@@ -111,11 +147,20 @@ export class TransferEngine {
       pubJwk,
       peerPubJwk: null,
       aesKey: null,
+      sendMediaKeyBytes: null,
+      recvMediaKeyBytes: null,
       keyId: '',
+      numericCode: '',
+      emojis: '',
+      keyEpoch: 1,
+      peerHasFrameTransform: false,
+      worker: null,
+      transformedSenders: new WeakSet(),
+      transformedReceivers: new WeakSet(),
       aesWaiters: [],
       makingOffer: false,
       ignoreOffer: false,
-      transport: 'CONNECTING', // 'LAN_P2P' | 'WAN_P2P' | 'CLOUD_RELAY' | 'CONNECTING'
+      transport: 'CONNECTING',
       rtcWaiters: [],
       recvQueue: Promise.resolve(),
       ecdhSent: false
@@ -123,19 +168,120 @@ export class TransferEngine {
 
     this.sessions.set(peerId, s);
 
-    // Send ECDH public key immediately for zero-knowledge Cloud Relay readiness
-    this.sendSignal(peerId, { kind: 'ecdh-pub', jwk: pubJwk });
+    this.sendSignal(peerId, {
+      kind: 'ecdh-pub',
+      jwk: pubJwk,
+      hasFrameTransform: hasRtpScriptTransform(),
+      epoch: 1
+    });
     s.ecdhSent = true;
 
     this.initPeerConnection(s);
     return s;
   }
 
+  _ensureWorker(s) {
+    if (s.worker) return s.worker;
+    if (!hasRtpScriptTransform() || typeof Worker === 'undefined') return null;
+    try {
+      const worker = new Worker('/e2e-worker.js');
+      s.worker = worker;
+      if (s.sendMediaKeyBytes) {
+        worker.postMessage({
+          type: 'set-key',
+          direction: 'encrypt',
+          rawKey: s.sendMediaKeyBytes,
+          epoch: s.keyEpoch
+        });
+      }
+      if (s.recvMediaKeyBytes) {
+        worker.postMessage({
+          type: 'set-key',
+          direction: 'decrypt',
+          rawKey: s.recvMediaKeyBytes,
+          epoch: s.keyEpoch
+        });
+      }
+      return worker;
+    } catch {
+      return null;
+    }
+  }
+
+  _syncWorkerKeys(s) {
+    if (!s.worker) return;
+    if (s.sendMediaKeyBytes) {
+      s.worker.postMessage({
+        type: 'set-key',
+        direction: 'encrypt',
+        rawKey: s.sendMediaKeyBytes,
+        epoch: s.keyEpoch
+      });
+    }
+    if (s.recvMediaKeyBytes) {
+      s.worker.postMessage({
+        type: 'set-key',
+        direction: 'decrypt',
+        rawKey: s.recvMediaKeyBytes,
+        epoch: s.keyEpoch
+      });
+    }
+  }
+
+  _attachSenderTransform(s, sender) {
+    if (!this.activeCall || this.activeCall.peerId !== s.peerId) return;
+    if (!this.activeCall.useFrameTransform) return;
+    if (!sender || s.transformedSenders.has(sender)) return;
+    const worker = this._ensureWorker(s);
+    if (!worker || typeof window.RTCRtpScriptTransform !== 'function') return;
+    try {
+      sender.transform = new window.RTCRtpScriptTransform(worker, { operation: 'encrypt' });
+      s.transformedSenders.add(sender);
+    } catch {
+      // Fall back gracefully without breaking DTLS-SRTP media flow
+    }
+  }
+
+  _attachReceiverTransform(s, receiver) {
+    if (!this.activeCall || this.activeCall.peerId !== s.peerId) return;
+    if (!this.activeCall.useFrameTransform) return;
+    if (!receiver || s.transformedReceivers.has(receiver)) return;
+    const worker = this._ensureWorker(s);
+    if (!worker || typeof window.RTCRtpScriptTransform !== 'function') return;
+    try {
+      receiver.transform = new window.RTCRtpScriptTransform(worker, { operation: 'decrypt' });
+      s.transformedReceivers.add(receiver);
+    } catch {
+      // Fall back gracefully
+    }
+  }
+
+  async rotateSessionKeys(peerId) {
+    const s = await this.ensureSession(peerId);
+    const ecdhPair = await createEcdhKeyPair();
+    const pubJwk = await exportPublicKeyJwk(ecdhPair.publicKey);
+    s.ecdhPair = ecdhPair;
+    s.pubJwk = pubJwk;
+    s.aesKey = null;
+    s.keyEpoch = (s.keyEpoch || 1) + 1;
+    s.ecdhSent = true;
+    this.sendSignal(peerId, {
+      kind: 'ecdh-pub',
+      jwk: pubJwk,
+      hasFrameTransform: hasRtpScriptTransform(),
+      epoch: s.keyEpoch,
+      isRotate: true
+    });
+    this.emitTransportState(peerId);
+    await this.waitForAesKey(s, 6000);
+    return this.getSessionSafety(peerId);
+  }
+
   initPeerConnection(s) {
     if (s.pc || typeof RTCPeerConnection === 'undefined') return;
     let pc;
     try {
-      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      pc = new RTCPeerConnection({ iceServers: this.iceServers });
     } catch {
       s.transport = 'CLOUD_RELAY';
       this.emitTransportState(s.peerId);
@@ -153,7 +299,23 @@ export class TransferEngine {
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
         this.inspectIceRoute(s);
-      } else if (state === 'failed' || state === 'disconnected') {
+        if (this.activeCall && this.activeCall.peerId === s.peerId) {
+          this.activeCall.state = 'active';
+          this.emitCallUpdate();
+        }
+      } else if (state === 'failed') {
+        if (s.transport === 'CONNECTING' || s.dataChannel?.readyState !== 'open') {
+          s.transport = 'CLOUD_RELAY';
+          this.emitTransportState(s.peerId);
+        }
+        if (this.activeCall && this.activeCall.peerId === s.peerId) {
+          this.onEvent({
+            type: 'engine-error',
+            peerId: s.peerId,
+            message: 'Direct P2P call blocked by firewall/NAT. Add a TURN server in Security Settings for strict networks.'
+          });
+        }
+      } else if (state === 'disconnected') {
         if (s.transport === 'CONNECTING' || s.dataChannel?.readyState !== 'open') {
           s.transport = 'CLOUD_RELAY';
           this.emitTransportState(s.peerId);
@@ -161,23 +323,51 @@ export class TransferEngine {
       }
     };
 
+    pc.ontrack = (ev) => {
+      if (!this.activeCall || this.activeCall.peerId !== s.peerId) return;
+      this._attachReceiverTransform(s, ev.receiver);
+      if (!this.activeCall.remoteStream) {
+        this.activeCall.remoteStream = new MediaStream();
+      }
+      const track = ev.track;
+      const alreadyHas = this.activeCall.remoteStream.getTracks().some((t) => t.id === track.id);
+      if (!alreadyHas) {
+        this.activeCall.remoteStream.addTrack(track);
+      }
+      this.activeCall.remoteStreamVersion = (this.activeCall.remoteStreamVersion || 0) + 1;
+      track.onunmute = () => {
+        if (this.activeCall) {
+          this.activeCall.remoteStreamVersion = (this.activeCall.remoteStreamVersion || 0) + 1;
+          this.emitCallUpdate();
+        }
+      };
+      track.onended = () => {
+        if (this.activeCall?.remoteStream) {
+          this.activeCall.remoteStream.removeTrack(track);
+          this.activeCall.remoteStreamVersion = (this.activeCall.remoteStreamVersion || 0) + 1;
+          this.emitCallUpdate();
+        }
+      };
+      this.emitCallUpdate();
+    };
+
+    pc.onsignalingstatechange = () => {
+      if (pc.signalingState === 'stable' && s.pendingNegotiation) {
+        s.pendingNegotiation = false;
+        this._negotiate(s);
+      }
+    };
+
+    pc.onnegotiationneeded = async () => {
+      if (!s.isInitiator && !this.activeCall) return;
+      this._negotiate(s);
+    };
+
     if (s.isInitiator) {
       const ctrl = pc.createDataChannel('ctrl', { ordered: true });
       const data = pc.createDataChannel('data', { ordered: true });
       this.wireCtrlChannel(s, ctrl);
       this.wireDataChannel(s, data);
-
-      pc.onnegotiationneeded = async () => {
-        try {
-          s.makingOffer = true;
-          await pc.setLocalDescription();
-          this.sendSignal(s.peerId, { kind: 'sdp', description: pc.localDescription.toJSON() });
-        } catch {
-          // ignore transient negotiation errors
-        } finally {
-          s.makingOffer = false;
-        }
-      };
     } else {
       pc.ondatachannel = (ev) => {
         if (ev.channel.label === 'ctrl') {
@@ -197,7 +387,7 @@ export class TransferEngine {
         const msg = JSON.parse(ev.data);
         this.handleAppControl(s.peerId, msg);
       } catch {
-        // ignore invalid json
+        // ignore
       }
     };
   }
@@ -283,7 +473,8 @@ export class TransferEngine {
       type: 'transport-changed',
       peerId,
       transport: effective,
-      keyId: s.keyId || ''
+      keyId: s.keyId || '',
+      safety: this.getSessionSafety(peerId)
     });
   }
 
@@ -292,22 +483,54 @@ export class TransferEngine {
     const s = await this.ensureSession(fromPeerId);
 
     if (payload.kind === 'ecdh-req') {
-      this.sendSignal(fromPeerId, { kind: 'ecdh-pub', jwk: s.pubJwk });
+      this.sendSignal(fromPeerId, {
+        kind: 'ecdh-pub',
+        jwk: s.pubJwk,
+        hasFrameTransform: hasRtpScriptTransform(),
+        epoch: s.keyEpoch || 1
+      });
       s.ecdhSent = true;
       return;
     }
 
     if (payload.kind === 'ecdh-pub' && payload.jwk) {
       try {
-        const keyId = await fingerprintJwkPair(s.pubJwk, payload.jwk);
-        const alreadyDerived = s.aesKey && s.keyId === keyId;
+        s.peerHasFrameTransform = Boolean(payload.hasFrameTransform);
+        const safety = await deriveSafetyDetails(s.pubJwk, payload.jwk);
+        const alreadyDerived = s.aesKey && s.keyId === safety.keyId;
+
         if (!alreadyDerived) {
           s.peerPubJwk = payload.jwk;
           s.aesKey = await deriveAesKeyFromPeerJwk(s.ecdhPair.privateKey, payload.jwk);
-          s.keyId = keyId;
-          // Acknowledge back once so both sides always converge on the exact same AES key
+          s.keyId = safety.keyId;
+          s.numericCode = safety.numericCode;
+          s.emojis = safety.emojis;
+          if (payload.epoch && payload.epoch > (s.keyEpoch || 1)) {
+            s.keyEpoch = payload.epoch;
+          }
+
+          // Derive isolated directional AES-256-GCM keys for WebRTC Frame E2E transforms
+          const sendLabel = `vayudrop-media-v3:${this.selfPeerId}->${fromPeerId}`;
+          const recvLabel = `vayudrop-media-v3:${fromPeerId}->${this.selfPeerId}`;
+          s.sendMediaKeyBytes = await deriveMediaKeyBytes(s.ecdhPair.privateKey, payload.jwk, sendLabel);
+          s.recvMediaKeyBytes = await deriveMediaKeyBytes(s.ecdhPair.privateKey, payload.jwk, recvLabel);
+          this._syncWorkerKeys(s);
+
           if (!payload.isReply) {
-            this.sendSignal(fromPeerId, { kind: 'ecdh-pub', jwk: s.pubJwk, isReply: true });
+            this.sendSignal(fromPeerId, {
+              kind: 'ecdh-pub',
+              jwk: s.pubJwk,
+              hasFrameTransform: hasRtpScriptTransform(),
+              epoch: s.keyEpoch,
+              isReply: true
+            });
+          }
+          if (payload.isRotate) {
+            this.onEvent({
+              type: 'keys-rotated',
+              peerId: fromPeerId,
+              safety: this.getSessionSafety(fromPeerId)
+            });
           }
           this.emitTransportState(fromPeerId);
         }
@@ -361,7 +584,7 @@ export class TransferEngine {
       try {
         await pc.addIceCandidate(payload.candidate);
       } catch {
-        // ignore stale ICE candidate
+        // ignore stale candidate
       }
     }
   }
@@ -415,14 +638,18 @@ export class TransferEngine {
   }
 
   sendAppControl(peerId, msg) {
-    // Always send reliable control messages over WebSocket signaling so offer/accept/complete/ack never stall behind saturated RTC buffers!
     this.sendSignal(peerId, { kind: 'app-ctrl', msg });
   }
 
   async waitForAesKey(s, timeoutMs = 6000) {
     if (s.aesKey) return s.aesKey;
     this.sendSignal(s.peerId, { kind: 'ecdh-req' });
-    this.sendSignal(s.peerId, { kind: 'ecdh-pub', jwk: s.pubJwk });
+    this.sendSignal(s.peerId, {
+      kind: 'ecdh-pub',
+      jwk: s.pubJwk,
+      hasFrameTransform: hasRtpScriptTransform(),
+      epoch: s.keyEpoch || 1
+    });
     s.ecdhSent = true;
 
     return new Promise((resolve, reject) => {
@@ -438,6 +665,688 @@ export class TransferEngine {
       s.aesWaiters.push(onReady);
     });
   }
+
+  // ==================== TRUE E2E ENCRYPTED MESSAGING & CHAT ====================
+
+  async sendEncryptedChat(peerId, peerName, text, { ttlMs = 0 } = {}) {
+    const cleanText = String(text || '');
+    if (!cleanText.trim()) return null;
+    const s = await this.ensureSession(peerId);
+    const aesKey = await this.waitForAesKey(s);
+
+    const msgId = safeRandomId();
+    const sentAt = Date.now();
+    const expiresAt = ttlMs > 0 ? sentAt + ttlMs : 0;
+
+    const envelope = await encryptJsonPayload(aesKey, {
+      kind: 'chat-msg',
+      id: msgId,
+      text: cleanText,
+      sentAt,
+      ttlMs
+    });
+
+    this.sendAppControl(peerId, {
+      kind: 'e2e-chat',
+      keyId: s.keyId,
+      envelope
+    });
+
+    const record = {
+      id: msgId,
+      peerId,
+      peerName,
+      direction: 'sent',
+      text: cleanText,
+      sentAt,
+      expiresAt,
+      ttlMs,
+      status: 'sent',
+      encrypted: true,
+      keyId: s.keyId
+    };
+
+    this.onEvent({ type: 'chat-message', message: record });
+    return record;
+  }
+
+  // Backward-compatible alias for clipboard text beaming (now 100% E2E AES-256-GCM!)
+  async sendText(peerId, peerName, text) {
+    return this.sendEncryptedChat(peerId, peerName, text, { ttlMs: 0 });
+  }
+
+  async sendChatMeta(peerId, metaKind, extra = {}) {
+    const s = await this.ensureSession(peerId);
+    if (!s.aesKey) return;
+    try {
+      const envelope = await encryptJsonPayload(s.aesKey, {
+        kind: metaKind,
+        ...extra,
+        ts: Date.now()
+      });
+      this.sendAppControl(peerId, {
+        kind: 'e2e-chat',
+        keyId: s.keyId,
+        envelope
+      });
+    } catch {
+      // ignore non-critical typing/receipt failure
+    }
+  }
+
+  // ==================== E2E AUDIO, VIDEO CALL & SCREEN SHARE ====================
+
+  async _negotiate(s) {
+    const pc = s?.pc;
+    if (!pc) return;
+    if (s.makingOffer || pc.signalingState !== 'stable') {
+      s.pendingNegotiation = true;
+      return;
+    }
+    try {
+      s.makingOffer = true;
+      await pc.setLocalDescription();
+      this.sendSignal(s.peerId, { kind: 'sdp', description: pc.localDescription.toJSON() });
+    } catch {
+      s.pendingNegotiation = true;
+    } finally {
+      s.makingOffer = false;
+    }
+  }
+
+  _preferVp8OnSender(pc, sender) {
+    try {
+      if (!pc || !sender || typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps?.codecs?.length) return;
+      const vp8 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
+      const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== 'video/vp8');
+      if (vp8.length === 0) return;
+      const transceiver = pc.getTransceivers().find((t) => t.sender === sender);
+      if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
+        transceiver.setCodecPreferences([...vp8, ...rest]);
+      }
+    } catch {
+      // Codec preference unsupported on older browsers — ignore gracefully
+    }
+  }
+
+  async _applyVideoSenderQuality(sender, { isScreen = false } = {}) {
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    const preset = QUALITY_PRESETS[this.callQuality] || QUALITY_PRESETS.hd1080;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = isScreen
+        ? Math.max(4_500_000, preset.maxBitrate)
+        : preset.maxBitrate;
+      params.encodings[0].maxFramerate = isScreen ? Math.max(30, preset.fps) : preset.fps;
+      params.degradationPreference = isScreen ? 'maintain-resolution' : preset.deg;
+      await sender.setParameters(params);
+    } catch {
+      // Some browsers restrict setParameters before negotiation finishes
+    }
+  }
+
+  async setCallQuality(qualityId) {
+    if (!QUALITY_PRESETS[qualityId]) return;
+    this.callQuality = qualityId;
+    const call = this.activeCall;
+    if (!call) return;
+    const preset = QUALITY_PRESETS[qualityId];
+    if (call.videoSender) {
+      await this._applyVideoSenderQuality(call.videoSender, { isScreen: call.screenSharing });
+    }
+    const camTrack = call.localStream?.getVideoTracks()[0];
+    if (camTrack && !call.screenSharing && typeof camTrack.applyConstraints === 'function') {
+      const isPortrait = typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+      camTrack
+        .applyConstraints({
+          width: { ideal: isPortrait ? preset.height : preset.width },
+          height: { ideal: isPortrait ? preset.width : preset.height },
+          frameRate: { ideal: preset.fps, max: preset.fps }
+        })
+        .catch(() => {});
+    }
+    this.emitCallUpdate();
+  }
+
+  emitCallUpdate() {
+    if (!this.activeCall) {
+      this.onEvent({ type: 'call-updated', call: null });
+      return;
+    }
+    this.onEvent({
+      type: 'call-updated',
+      call: {
+        callId: this.activeCall.callId,
+        peerId: this.activeCall.peerId,
+        peerName: this.activeCall.peerName,
+        mode: this.activeCall.mode,
+        direction: this.activeCall.direction,
+        state: this.activeCall.state, // 'calling' | 'remote-ringing' | 'ringing' | 'connecting' | 'active'
+        micMuted: this.activeCall.micMuted,
+        camOff: this.activeCall.camOff,
+        screenSharing: this.activeCall.screenSharing,
+        remoteScreenSharing: Boolean(this.activeCall.remoteScreenSharing),
+        remoteCamOff: Boolean(this.activeCall.remoteCamOff),
+        facingMode: this.activeCall.facingMode,
+        quality: this.callQuality,
+        startedAt: this.activeCall.startedAt,
+        e2eLabel: this.activeCall.useFrameTransform
+          ? 'DTLS-SRTP + AES-256 Frame E2E'
+          : 'DTLS-SRTP P2P E2E',
+        useFrameTransform: this.activeCall.useFrameTransform,
+        localStream: this.activeCall.localStream,
+        screenStream: this.activeCall.screenStream,
+        remoteStream: this.activeCall.remoteStream,
+        remoteStreamVersion: this.activeCall.remoteStreamVersion || 0
+      }
+    });
+  }
+
+  _sendCallMeta(call) {
+    if (!call) return;
+    this.sendAppControl(call.peerId, {
+      kind: 'call-meta',
+      callId: call.callId,
+      screenSharing: Boolean(call.screenSharing),
+      camOff: Boolean(call.camOff)
+    });
+  }
+
+  async _acquireUserMedia({ wantAudio = true, wantVideo = false, facingMode = 'user' }) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera/microphone access requires HTTPS and a supported browser.');
+    }
+    const preset = QUALITY_PRESETS[this.callQuality] || QUALITY_PRESETS.hd1080;
+    const isPortrait = typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    const idealW = isPortrait ? preset.height : preset.width;
+    const idealH = isPortrait ? preset.width : preset.height;
+
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: wantAudio
+          ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          : false,
+        video: wantVideo
+          ? {
+              facingMode,
+              width: { ideal: idealW },
+              height: { ideal: idealH },
+              frameRate: { ideal: preset.fps, max: preset.fps }
+            }
+          : false
+      });
+    } catch (err) {
+      // Retry looser video constraints if ideal resolution rejected
+      if (wantVideo) {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: wantAudio
+              ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+              : false,
+            video: { facingMode }
+          });
+        } catch {
+          // fall through to audio-only
+        }
+      }
+      if (wantVideo && wantAudio) {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+      }
+      throw err;
+    }
+  }
+
+  async _acquireDisplayMedia() {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error('Screen sharing is only supported on desktop browsers (Chrome, Edge, Safari, Firefox).');
+    }
+    const preset = QUALITY_PRESETS[this.callQuality] || QUALITY_PRESETS.hd1080;
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          frameRate: { ideal: Math.max(30, preset.fps), max: 60 },
+          width: { max: 1920 },
+          height: { max: 1080 }
+        },
+        audio: { echoCancellation: false, noiseSuppression: false }
+      });
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack && 'contentHint' in vTrack) {
+        vTrack.contentHint = 'detail';
+      }
+      return stream;
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'AbortError') {
+        throw err;
+      }
+      // Fallback without system audio / strict dimensions
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack && 'contentHint' in vTrack) {
+        vTrack.contentHint = 'detail';
+      }
+      return stream;
+    }
+  }
+
+  async _attachCallTracks(s, call) {
+    const pc = s.pc;
+    if (!pc) return;
+    if (call.localStream) {
+      for (const track of call.localStream.getTracks()) {
+        if (track.kind === 'audio') {
+          if (call.audioSender) {
+            await call.audioSender.replaceTrack(track);
+          } else {
+            call.audioSender = pc.addTrack(track, call.localStream);
+            this._attachSenderTransform(s, call.audioSender);
+          }
+        } else if (track.kind === 'video' && !call.screenSharing) {
+          if (call.videoSender) {
+            await call.videoSender.replaceTrack(track);
+          } else {
+            call.videoSender = pc.addTrack(track, call.localStream);
+            if (call.useFrameTransform) this._preferVp8OnSender(pc, call.videoSender);
+            this._attachSenderTransform(s, call.videoSender);
+          }
+          await this._applyVideoSenderQuality(call.videoSender, { isScreen: false });
+        }
+      }
+    }
+    if (call.screenStream) {
+      const sTrack = call.screenStream.getVideoTracks()[0];
+      if (sTrack) {
+        if (call.videoSender) {
+          await call.videoSender.replaceTrack(sTrack);
+        } else {
+          call.videoSender = pc.addTrack(sTrack, call.screenStream);
+          if (call.useFrameTransform) this._preferVp8OnSender(pc, call.videoSender);
+          this._attachSenderTransform(s, call.videoSender);
+        }
+        await this._applyVideoSenderQuality(call.videoSender, { isScreen: true });
+      }
+    }
+    await this._negotiate(s);
+    this._sendCallMeta(call);
+  }
+
+  async startCall(peerId, peerName, mode = 'video') {
+    if (this.activeCall) {
+      throw new Error('Another call is already active.');
+    }
+    const s = await this.ensureSession(peerId);
+    await this.waitForAesKey(s, 6000);
+
+    const callId = safeRandomId();
+    const canFrameE2E = hasRtpScriptTransform() && s.peerHasFrameTransform;
+    let localStream = null;
+    let screenStream = null;
+
+    try {
+      if (mode === 'screen') {
+        screenStream = await this._acquireDisplayMedia();
+        try {
+          localStream = await this._acquireUserMedia({ wantAudio: true, wantVideo: false });
+        } catch {
+          localStream = null;
+        }
+      } else {
+        localStream = await this._acquireUserMedia({
+          wantAudio: true,
+          wantVideo: mode === 'video',
+          facingMode: 'user'
+        });
+      }
+    } catch (err) {
+      throw new Error(err?.message || 'Permission denied for microphone/camera/screen.');
+    }
+
+    const hasVideoTrack = Boolean(localStream?.getVideoTracks().length);
+    this.activeCall = {
+      callId,
+      peerId,
+      peerName,
+      mode,
+      direction: 'outgoing',
+      state: 'calling',
+      micMuted: !localStream?.getAudioTracks().length,
+      camOff: mode === 'audio' || (mode === 'video' && !hasVideoTrack),
+      screenSharing: mode === 'screen',
+      remoteScreenSharing: false,
+      remoteCamOff: false,
+      facingMode: 'user',
+      startedAt: Date.now(),
+      useFrameTransform: canFrameE2E,
+      localStream,
+      screenStream,
+      remoteStream: new MediaStream(),
+      remoteStreamVersion: 0,
+      audioSender: null,
+      videoSender: null
+    };
+
+    if (screenStream) {
+      const vt = screenStream.getVideoTracks()[0];
+      if (vt) vt.onended = () => this.toggleScreenShare(false);
+    }
+
+    this.emitCallUpdate();
+
+    this.sendAppControl(peerId, {
+      kind: 'call-offer',
+      callId,
+      mode,
+      useFrameTransform: canFrameE2E,
+      hasFrameTransform: hasRtpScriptTransform()
+    });
+  }
+
+  async answerCall(callId, { acceptVideo = false } = {}) {
+    const call = this.activeCall;
+    if (!call || call.callId !== callId) return;
+
+    const s = await this.ensureSession(call.peerId);
+    await this.waitForAesKey(s, 6000);
+
+    let localStream = null;
+    try {
+      localStream = await this._acquireUserMedia({
+        wantAudio: true,
+        wantVideo: acceptVideo,
+        facingMode: 'user'
+      });
+    } catch (err) {
+      this.onEvent({
+        type: 'engine-error',
+        peerId: call.peerId,
+        message: err?.message || 'Could not access microphone/camera.'
+      });
+      this.declineCall(callId);
+      return;
+    }
+
+    call.localStream = localStream;
+    call.micMuted = !localStream.getAudioTracks().length;
+    call.camOff = !acceptVideo || !localStream.getVideoTracks().length;
+    call.state = 'connecting';
+    call.startedAt = Date.now();
+    this.emitCallUpdate();
+
+    await this._attachCallTracks(s, call);
+    this.sendAppControl(call.peerId, {
+      kind: 'call-accept',
+      callId,
+      useFrameTransform: call.useFrameTransform
+    });
+  }
+
+  declineCall(callId) {
+    const call = this.activeCall;
+    if (!call || call.callId !== callId) return;
+    this.sendAppControl(call.peerId, { kind: 'call-decline', callId });
+    this._cleanupActiveCall('declined');
+  }
+
+  endCall(reason = 'ended') {
+    const call = this.activeCall;
+    if (!call) return;
+    this.sendAppControl(call.peerId, { kind: 'call-end', callId: call.callId, reason });
+    this._cleanupActiveCall(reason);
+  }
+
+  _cleanupActiveCall(reason = 'ended') {
+    const call = this.activeCall;
+    if (!call) return;
+
+    const durationSec = call.state === 'active' || call.state === 'connecting'
+      ? Math.max(0, Math.round((Date.now() - call.startedAt) / 1000))
+      : 0;
+
+    const s = this.sessions.get(call.peerId);
+    if (s?.pc) {
+      try { if (call.audioSender) s.pc.removeTrack(call.audioSender); } catch {}
+      try { if (call.videoSender) s.pc.removeTrack(call.videoSender); } catch {}
+    }
+
+    if (call.localStream) {
+      for (const t of call.localStream.getTracks()) {
+        try { t.stop(); } catch {}
+      }
+    }
+    if (call.screenStream) {
+      for (const t of call.screenStream.getTracks()) {
+        try { t.stop(); } catch {}
+      }
+    }
+
+    const summary = {
+      id: call.callId,
+      peerId: call.peerId,
+      peerName: call.peerName,
+      direction: call.direction === 'outgoing' ? 'sent' : 'received',
+      kind: 'call',
+      callMode: call.mode,
+      fileName: `${call.mode === 'screen' ? 'Screen Share' : call.mode === 'video' ? 'Video Call' : 'Audio Call'}`,
+      fileCount: 1,
+      totalBytes: 0,
+      durationSec,
+      transport: s?.transport || 'WAN_P2P',
+      e2eLabel: call.useFrameTransform ? 'DTLS-SRTP + AES-256 Frame E2E' : 'DTLS-SRTP P2P E2E',
+      avgSpeedMbps: 0,
+      status: reason === 'declined' ? 'cancelled' : 'completed',
+      createdAt: Date.now()
+    };
+
+    this.activeCall = null;
+    this.lastStatsBytes = null;
+    this.lastStatsTs = 0;
+    this.emitCallUpdate();
+    this.onEvent({ type: 'call-ended', summary });
+  }
+
+  toggleMic() {
+    const call = this.activeCall;
+    if (!call?.localStream) return false;
+    call.micMuted = !call.micMuted;
+    for (const t of call.localStream.getAudioTracks()) {
+      t.enabled = !call.micMuted;
+    }
+    this.emitCallUpdate();
+    return !call.micMuted;
+  }
+
+  async toggleCamera() {
+    const call = this.activeCall;
+    if (!call) return false;
+    const s = this.sessions.get(call.peerId);
+    if (!s?.pc) return false;
+
+    const existingVideoTrack = call.localStream?.getVideoTracks()[0];
+    if (existingVideoTrack && !call.screenSharing) {
+      call.camOff = !call.camOff;
+      existingVideoTrack.enabled = !call.camOff;
+      this.emitCallUpdate();
+      this._sendCallMeta(call);
+      return !call.camOff;
+    }
+
+    try {
+      const camStream = await this._acquireUserMedia({
+        wantAudio: false,
+        wantVideo: true,
+        facingMode: call.facingMode || 'user'
+      });
+      const newTrack = camStream.getVideoTracks()[0];
+      if (!newTrack) return false;
+      if (!call.localStream) call.localStream = new MediaStream();
+      const oldCam = call.localStream.getVideoTracks()[0];
+      if (oldCam) {
+        oldCam.stop();
+        call.localStream.removeTrack(oldCam);
+      }
+      call.localStream.addTrack(newTrack);
+      call.camOff = false;
+      call.screenSharing = false;
+      if (call.screenStream) {
+        for (const t of call.screenStream.getTracks()) t.stop();
+        call.screenStream = null;
+      }
+      if (call.videoSender) {
+        await call.videoSender.replaceTrack(newTrack);
+      } else {
+        call.videoSender = s.pc.addTrack(newTrack, call.localStream);
+        if (call.useFrameTransform) this._preferVp8OnSender(s.pc, call.videoSender);
+        this._attachSenderTransform(s, call.videoSender);
+        await this._negotiate(s);
+      }
+      await this._applyVideoSenderQuality(call.videoSender, { isScreen: false });
+      this.emitCallUpdate();
+      this._sendCallMeta(call);
+      return true;
+    } catch (err) {
+      this.onEvent({ type: 'engine-error', peerId: call.peerId, message: err?.message || 'Camera unavailable.' });
+      return false;
+    }
+  }
+
+  async switchCamera() {
+    const call = this.activeCall;
+    if (!call || call.screenSharing) return;
+    const nextFacing = call.facingMode === 'user' ? 'environment' : 'user';
+    const preset = QUALITY_PRESETS[this.callQuality] || QUALITY_PRESETS.hd1080;
+    const isPortrait = typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: nextFacing,
+          width: { ideal: isPortrait ? preset.height : preset.width },
+          height: { ideal: isPortrait ? preset.width : preset.height }
+        }
+      });
+      const newTrack = camStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      const oldTrack = call.localStream?.getVideoTracks()[0];
+      if (oldTrack) {
+        oldTrack.stop();
+        call.localStream.removeTrack(oldTrack);
+      }
+      if (!call.localStream) call.localStream = new MediaStream();
+      call.localStream.addTrack(newTrack);
+      call.facingMode = nextFacing;
+      call.camOff = false;
+      if (call.videoSender) {
+        await call.videoSender.replaceTrack(newTrack);
+      }
+      this.emitCallUpdate();
+    } catch (err) {
+      this.onEvent({ type: 'engine-error', peerId: call.peerId, message: err?.message || 'Could not switch camera.' });
+    }
+  }
+
+  async toggleScreenShare(forceState = null) {
+    const call = this.activeCall;
+    if (!call) return false;
+    const s = this.sessions.get(call.peerId);
+    if (!s?.pc) return false;
+
+    const wantShare = forceState === null ? !call.screenSharing : forceState;
+
+    if (!wantShare) {
+      if (call.screenStream) {
+        for (const t of call.screenStream.getTracks()) t.stop();
+        call.screenStream = null;
+      }
+      call.screenSharing = false;
+      const camTrack = call.localStream?.getVideoTracks()[0] || null;
+      if (call.videoSender) {
+        await call.videoSender.replaceTrack(camTrack && !call.camOff ? camTrack : null);
+        await this._applyVideoSenderQuality(call.videoSender, { isScreen: false });
+      }
+      this.emitCallUpdate();
+      this._sendCallMeta(call);
+      return false;
+    }
+
+    try {
+      const displayStream = await this._acquireDisplayMedia();
+      const screenTrack = displayStream.getVideoTracks()[0];
+      if (!screenTrack) return false;
+      call.screenStream = displayStream;
+      call.screenSharing = true;
+      screenTrack.onended = () => this.toggleScreenShare(false);
+
+      if (call.videoSender) {
+        await call.videoSender.replaceTrack(screenTrack);
+      } else {
+        call.videoSender = s.pc.addTrack(screenTrack, displayStream);
+        if (call.useFrameTransform) this._preferVp8OnSender(s.pc, call.videoSender);
+        this._attachSenderTransform(s, call.videoSender);
+        await this._negotiate(s);
+      }
+      await this._applyVideoSenderQuality(call.videoSender, { isScreen: true });
+      this.emitCallUpdate();
+      this._sendCallMeta(call);
+      return true;
+    } catch (err) {
+      if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
+        this.onEvent({
+          type: 'engine-error',
+          peerId: call.peerId,
+          message: err?.message || 'Screen sharing is not supported on this device/browser.'
+        });
+      }
+      return false;
+    }
+  }
+
+  async getCallStats() {
+    const call = this.activeCall;
+    if (!call) return null;
+    const s = this.sessions.get(call.peerId);
+    if (!s?.pc) return null;
+    try {
+      const stats = await s.pc.getStats();
+      let rttMs = null;
+      let width = 0;
+      let height = 0;
+      let fps = 0;
+      let bytesRx = 0;
+      stats.forEach((report) => {
+        if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.currentRoundTripTime !== undefined) {
+          rttMs = Math.round(report.currentRoundTripTime * 1000);
+        }
+        if (report.type === 'inbound-rtp' && report.kind === 'video') {
+          width = report.frameWidth || width;
+          height = report.frameHeight || height;
+          fps = Math.round(report.framesPerSecond || fps);
+          bytesRx += report.bytesReceived || 0;
+        } else if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+          bytesRx += report.bytesReceived || 0;
+        }
+      });
+      const now = performance.now();
+      let kbps = 0;
+      if (this.lastStatsBytes !== null && this.lastStatsTs > 0 && now > this.lastStatsTs) {
+        kbps = Math.max(0, Math.round(((bytesRx - this.lastStatsBytes) * 8) / (now - this.lastStatsTs)));
+      }
+      this.lastStatsBytes = bytesRx;
+      this.lastStatsTs = now;
+      return { rttMs, width, height, fps, kbps, transport: s.transport };
+    } catch {
+      return null;
+    }
+  }
+
+  // ==================== FILE & FOLDER TRANSFERS ====================
 
   async resolveTransportForSend(peerId, timeoutMs = 3800) {
     const s = await this.ensureSession(peerId);
@@ -487,46 +1396,6 @@ export class TransferEngine {
     s.transport = 'CLOUD_RELAY';
     this.emitTransportState(peerId);
     return { mode: 'CLOUD_RELAY', session: s };
-  }
-
-  async sendText(peerId, peerName, text) {
-    const cleanText = String(text || '');
-    if (!cleanText.trim()) return;
-    const s = await this.ensureSession(peerId);
-    const tId = safeRandomId();
-    const transport =
-      s.preferredRoute === 'relay'
-        ? 'CLOUD_RELAY'
-        : s.transport === 'CONNECTING'
-          ? 'CLOUD_RELAY'
-          : s.transport;
-
-    this.sendAppControl(peerId, {
-      kind: 'text-beam',
-      tId,
-      text: cleanText,
-      transport,
-      sentAt: Date.now()
-    });
-
-    this.onEvent({
-      type: 'text-sent',
-      transfer: {
-        id: tId,
-        peerId,
-        peerName,
-        direction: 'sent',
-        kind: 'text',
-        text: cleanText,
-        fileName: cleanText.slice(0, 80),
-        fileCount: 1,
-        totalBytes: new TextEncoder().encode(cleanText).length,
-        transport,
-        avgSpeedMbps: 0,
-        status: 'completed',
-        createdAt: Date.now()
-      }
-    });
   }
 
   async sendFiles(peerId, peerName, fileEntries) {
@@ -670,7 +1539,6 @@ export class TransferEngine {
     let lastEmit = startTime;
     let globalSeq = 0;
 
-    // Safely clamp RTC chunk size against pc.sctp.maxMessageSize when reported
     let activeChunkSize = mode === 'CLOUD_RELAY' ? RELAY_CHUNK_SIZE : RTC_CHUNK_SIZE;
     if (mode !== 'CLOUD_RELAY' && session.pc?.sctp?.maxMessageSize) {
       const safeMax = Math.floor(session.pc.sctp.maxMessageSize - 1024);
@@ -822,19 +1690,13 @@ export class TransferEngine {
         });
       }
       const frame = encodeFrame(
-        {
-          tId: meta.tId,
-          fIdx: meta.fIdx,
-          seq: meta.seq,
-          last: meta.last
-        },
+        { tId: meta.tId, fIdx: meta.fIdx, seq: meta.seq, last: meta.last },
         plainBuffer
       );
       dc.send(frame);
       return;
     }
 
-    // Encrypted WebSocket Binary Cloud Relay with sliding window & stall detection
     const aesKey = await this.waitForAesKey(session);
     while (meta.seq - sendState.ackedSeq > RELAY_WINDOW_CHUNKS) {
       if (sendState.cancelled) throw new Error('Cancelled');
@@ -927,28 +1789,127 @@ export class TransferEngine {
     this.onEvent({ type: 'incoming-cleared', tId });
   }
 
-  handleAppControl(peerId, msg) {
+  async handleAppControl(peerId, msg) {
     if (!msg || typeof msg.kind !== 'string') return;
 
     switch (msg.kind) {
-      case 'text-beam': {
-        this.onEvent({
-          type: 'text-received',
-          transfer: {
-            id: msg.tId || safeRandomId(),
-            peerId,
-            direction: 'received',
-            kind: 'text',
-            text: msg.text || '',
-            fileName: String(msg.text || '').slice(0, 80),
-            fileCount: 1,
-            totalBytes: new TextEncoder().encode(msg.text || '').length,
-            transport: msg.transport || 'CLOUD_RELAY',
-            avgSpeedMbps: 0,
-            status: 'completed',
-            createdAt: Date.now()
+      case 'e2e-chat': {
+        const s = await this.ensureSession(peerId);
+        try {
+          const aesKey = await this.waitForAesKey(s, 4000);
+          const decrypted = await decryptJsonPayload(aesKey, msg.envelope);
+          if (decrypted.kind === 'chat-msg') {
+            const ttlMs = Number(decrypted.ttlMs) || 0;
+            this.onEvent({
+              type: 'chat-message',
+              message: {
+                id: decrypted.id || safeRandomId(),
+                peerId,
+                direction: 'received',
+                text: String(decrypted.text || ''),
+                sentAt: decrypted.sentAt || Date.now(),
+                expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
+                ttlMs,
+                status: 'received',
+                encrypted: true,
+                keyId: s.keyId
+              }
+            });
+          } else if (decrypted.kind === 'typing') {
+            this.onEvent({ type: 'chat-typing', peerId, active: Boolean(decrypted.active) });
+          } else if (decrypted.kind === 'read') {
+            this.onEvent({ type: 'chat-read', peerId, upToTs: decrypted.ts || Date.now() });
+          } else if (decrypted.kind === 'burn') {
+            this.onEvent({ type: 'chat-burn', peerId });
           }
+        } catch (err) {
+          console.warn('Encrypted chat decrypt failed:', err?.message);
+        }
+        break;
+      }
+
+      case 'call-offer': {
+        if (this.activeCall) {
+          this.sendAppControl(peerId, { kind: 'call-busy', callId: msg.callId });
+          return;
+        }
+        await this.ensureSession(peerId);
+        const canFrameE2E =
+          Boolean(msg.useFrameTransform) &&
+          hasRtpScriptTransform() &&
+          Boolean(msg.hasFrameTransform);
+
+        this.activeCall = {
+          callId: msg.callId,
+          peerId,
+          peerName: '',
+          mode: msg.mode || 'video',
+          direction: 'incoming',
+          state: 'ringing',
+          micMuted: false,
+          camOff: msg.mode === 'audio',
+          screenSharing: false,
+          remoteScreenSharing: msg.mode === 'screen',
+          remoteCamOff: msg.mode === 'audio',
+          facingMode: 'user',
+          startedAt: Date.now(),
+          useFrameTransform: canFrameE2E,
+          localStream: null,
+          screenStream: null,
+          remoteStream: new MediaStream(),
+          remoteStreamVersion: 0,
+          audioSender: null,
+          videoSender: null
+        };
+        // Send instant ringing acknowledgment so caller sees "Ringing..." and hears ringback
+        this.sendAppControl(peerId, { kind: 'call-ringing', callId: msg.callId });
+        this.emitCallUpdate();
+        break;
+      }
+
+      case 'call-ringing': {
+        if (!this.activeCall || this.activeCall.callId !== msg.callId) return;
+        if (this.activeCall.state === 'calling') {
+          this.activeCall.state = 'remote-ringing';
+          this.emitCallUpdate();
+        }
+        break;
+      }
+
+      case 'call-meta': {
+        if (!this.activeCall || this.activeCall.callId !== msg.callId) return;
+        this.activeCall.remoteScreenSharing = Boolean(msg.screenSharing);
+        this.activeCall.remoteCamOff = Boolean(msg.camOff);
+        this.emitCallUpdate();
+        break;
+      }
+
+      case 'call-accept': {
+        if (!this.activeCall || this.activeCall.callId !== msg.callId) return;
+        const s = await this.ensureSession(peerId);
+        this.activeCall.useFrameTransform = Boolean(msg.useFrameTransform && this.activeCall.useFrameTransform);
+        this.activeCall.state = 'connecting';
+        this.activeCall.startedAt = Date.now();
+        this.emitCallUpdate();
+        await this._attachCallTracks(s, this.activeCall);
+        break;
+      }
+
+      case 'call-decline':
+      case 'call-busy': {
+        if (!this.activeCall || this.activeCall.callId !== msg.callId) return;
+        this.onEvent({
+          type: 'engine-error',
+          peerId,
+          message: msg.kind === 'call-busy' ? 'Peer is busy on another call.' : 'Call declined.'
         });
+        this._cleanupActiveCall('declined');
+        break;
+      }
+
+      case 'call-end': {
+        if (!this.activeCall || this.activeCall.callId !== msg.callId) return;
+        this._cleanupActiveCall(msg.reason || 'ended');
         break;
       }
 
@@ -1196,23 +2157,24 @@ export class TransferEngine {
       });
     }
 
-    // Trigger finalization if transfer-complete arrived slightly ahead of trailing binary frames
     if (recv.finalizeRequested) {
       this._tryFinalizeIncoming(s.peerId, recv);
     }
   }
 
   closePeer(peerId) {
+    if (this.activeCall?.peerId === peerId) {
+      this._cleanupActiveCall('ended');
+    }
     this.sessionPromises.delete(peerId);
     const s = this.sessions.get(peerId);
     if (s) {
+      try { s.worker?.terminate(); } catch {}
       try {
         s.ctrlChannel?.close();
         s.dataChannel?.close();
         s.pc?.close();
-      } catch {
-        // ignore
-      }
+      } catch {}
       this.sessions.delete(peerId);
     }
     for (const [tId, send] of this.activeSends.entries()) {
@@ -1225,6 +2187,9 @@ export class TransferEngine {
   }
 
   destroy() {
+    if (this.activeCall) {
+      this._cleanupActiveCall('ended');
+    }
     for (const peerId of Array.from(this.sessions.keys())) {
       this.closePeer(peerId);
     }

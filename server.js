@@ -13,20 +13,38 @@ const app = express();
 app.set('trust proxy', true);
 app.use(express.json({ limit: '1mb' }));
 
-// Health endpoint for diagnostics and readiness
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'vayudrop',
-    version: '2.0.0',
+    version: '3.5.0',
     peersOnline: peersById.size,
     relayedFrames,
     relayedBytes,
+    hasServerTurn: Boolean(process.env.TURN_URL),
     timestamp: Date.now()
   });
 });
 
-// Serve production Vite build
+app.get('/api/rtc-config', (_req, res) => {
+  const iceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+  if (process.env.TURN_URL) {
+    const urls = process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      const turnEntry = { urls };
+      if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+      iceServers.push(turnEntry);
+    }
+  }
+  res.json({ iceServers, hasServerTurn: Boolean(process.env.TURN_URL) });
+});
+
 const distDir = path.join(__dirname, 'dist');
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir, { maxAge: '1h', index: false }));
@@ -38,7 +56,7 @@ if (fs.existsSync(distDir)) {
   });
 } else {
   app.get('/', (_req, res) => {
-    res.status(200).send('VayuDrop backend running. Build frontend with `npm run build`.');
+    res.status(200).send('VayuDrop v3.5 backend running. Build frontend with `npm run build`.');
   });
 }
 
@@ -125,7 +143,7 @@ function toPublicPeer(peer, relation) {
     browser: peer.device.browser,
     autoAccept: peer.device.autoAccept,
     deviceId: peer.device.deviceId,
-    relation // 'nearby' | 'mesh' | 'paired'
+    relation
   };
 }
 
@@ -295,6 +313,16 @@ wss.on('connection', (ws, req) => {
     switch (msg.type) {
       case 'hello': {
         client.device = sanitizeDeviceInfo(msg.device);
+        // Reclaim tab's preferred 6-digit PIN across brief disconnects if free
+        if (typeof msg.preferredPin === 'string') {
+          const wanted = msg.preferredPin.replace(/\D/g, '');
+          if (/^\d{6}$/.test(wanted) && wanted !== client.pin && !peerByPin.has(wanted)) {
+            peerByPin.delete(client.pin);
+            client.pin = wanted;
+            peerByPin.set(wanted, client);
+            sendJson(ws, { type: 'pin-updated', pin: wanted });
+          }
+        }
         if (typeof msg.meshKey === 'string') {
           client.meshHash = hashMeshKey(msg.meshKey);
         }
@@ -384,7 +412,13 @@ wss.on('connection', (ws, req) => {
     const prevPaired = Array.from(client.pairedPeers);
 
     peersById.delete(peerId);
-    peerByPin.delete(pin);
+    if (peerByPin.get(pin) === client) {
+      peerByPin.delete(pin);
+    }
+    // Clean reclaimed pin too if different
+    if (peerByPin.get(client.pin) === client) {
+      peerByPin.delete(client.pin);
+    }
 
     for (const pId of prevPaired) {
       const other = peersById.get(pId);
@@ -419,5 +453,5 @@ const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 server.listen(PORT, HOST, () => {
-  console.log(`VayuDrop v2 server listening at http://localhost:${PORT}`);
+  console.log(`VayuDrop v3.5 server listening at http://localhost:${PORT}`);
 });
